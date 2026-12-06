@@ -26,7 +26,8 @@ const ONLINE_WINDOW_S = 120
 const MAX_DELTA_BYTES = 4 * 1024 ** 3
 
 const app = Fastify({ logger: true, bodyLimit: 16 * 1024 * 1024 })
-await app.register(cors, { origin: true })
+// O @fastify/cors só libera GET/HEAD/POST por padrão; o app também usa PUT, PATCH e DELETE
+await app.register(cors, { origin: true, methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] })
 await app.register(jwt, { secret: JWT_SECRET })
 
 app.setErrorHandler((err, req, reply) => {
