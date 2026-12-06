@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-export const dataDir = fileURLToPath(new URL('../data/', import.meta.url))
+export const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : fileURLToPath(new URL('../data/', import.meta.url))
 export const torrentsDir = path.join(dataDir, 'torrents')
 export const coversDir = path.join(dataDir, 'covers')
 for (const dir of [dataDir, torrentsDir, coversDir]) mkdirSync(dir, { recursive: true })
@@ -133,3 +133,42 @@ for (const [table, column, ddl] of [
 ]) {
   if (!columns(table).includes(column)) db.exec(ddl)
 }
+
+// ---------- Replicação entre super nós ----------
+// Contadores de upload/download por nó de origem (cada nó só soma o que recebeu; o total é a soma de todos).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS stats_origin (
+    username     TEXT NOT NULL COLLATE NOCASE,
+    origin       TEXT NOT NULL,
+    uploaded     INTEGER NOT NULL DEFAULT 0,
+    downloaded   INTEGER NOT NULL DEFAULT 0,
+    seed_seconds INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, origin)
+  );
+`)
+for (const [table, column, ddl] of [
+  ['users', 'updated_at', 'ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0'],
+  ['reports', 'uid', 'ALTER TABLE reports ADD COLUMN uid TEXT'],
+  ['reports', 'updated_at', 'ALTER TABLE reports ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0']
+]) {
+  if (!columns(table).includes(column)) db.exec(ddl)
+}
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS reports_uid ON reports(uid);
+  UPDATE reports SET uid = lower(hex(randomblob(12))) WHERE uid IS NULL;
+  UPDATE users SET updated_at = CAST(strftime('%s', created_at) AS INTEGER) WHERE updated_at = 0;
+
+  -- Qualquer mudança nos dados da conta marca o horário (a replicação usa "o mais recente vence")
+  CREATE TRIGGER IF NOT EXISTS users_touch_insert AFTER INSERT ON users WHEN NEW.updated_at = 0
+  BEGIN UPDATE users SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS users_touch_update
+  AFTER UPDATE OF username, password_hash, passkey, email, role, banned, bio ON users
+  WHEN NEW.updated_at = OLD.updated_at
+  BEGIN UPDATE users SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = NEW.id; END;
+
+  CREATE TRIGGER IF NOT EXISTS reports_touch_insert AFTER INSERT ON reports WHEN NEW.uid IS NULL OR NEW.updated_at = 0
+  BEGIN UPDATE reports SET uid = COALESCE(NEW.uid, lower(hex(randomblob(12)))), updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS reports_touch_update AFTER UPDATE OF resolved ON reports WHEN NEW.updated_at = OLD.updated_at
+  BEGIN UPDATE reports SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = NEW.id; END;
+`)

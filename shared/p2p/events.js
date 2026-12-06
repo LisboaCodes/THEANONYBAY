@@ -48,8 +48,10 @@ export function signEvent (identity, kind, content, createdAt = nowSeconds()) {
 // Assinatura de texto livre, usada só para provar a posse da chave ao vincular a conta.
 // O prefixo impede que essa função seja usada para assinar um evento forjado.
 export const LINK_PREFIX = 'anonybay-link:'
+// Requisições entre super nós (replicação dos dados privados) também são assinadas
+export const NODE_PREFIX = 'anonybay-node:'
 export function signText (identity, text) {
-  if (!text.startsWith(LINK_PREFIX)) throw new Error('Texto não permitido para assinatura.')
+  if (!text.startsWith(LINK_PREFIX) && !text.startsWith(NODE_PREFIX)) throw new Error('Texto não permitido para assinatura.')
   return sign(null, Buffer.from(text), createPrivateKey(identity.privateKey)).toString('hex')
 }
 export function verifyText (pubkey, text, sig) {

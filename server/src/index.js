@@ -12,6 +12,7 @@ import {
 } from './tracker.js'
 import { adminPubkey, devMode, gossip, issueCert, linkKey, publishAsServer, serverIdentity, startP2P, store, trust } from './p2p.js'
 import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
+import { addStats, exportChanges, readSyncFile, requireNode, startNodeSync, syncOnce } from './nodesync.js'
 
 const PORT = Number(process.env.PORT || 4000)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -33,11 +34,24 @@ app.setErrorHandler((err, req, reply) => {
 
 const BANNED_MESSAGE = 'Esta conta foi banida pela administração da comunidade.'
 
-const auth = async (req, reply) => {
-  try { await req.jwtVerify() } catch { return reply.code(401).send({ error: 'Faça login para continuar.' }) }
-  if (userById.get(req.user.id)?.banned) return reply.code(403).send({ error: BANNED_MESSAGE })
+// O token carrega o nome de usuário (igual em todos os super nós); o id numérico é local de cada nó.
+// Assim um login feito num nó continua valendo quando o app troca de nó (failover).
+const userByName = db.prepare('SELECT * FROM users WHERE username = ?')
+const sessionToken = (user) => app.jwt.sign({ u: user.username })
+async function resolveSession (req) {
+  await req.jwtVerify()
+  const user = req.user.u ? userByName.get(req.user.u) : null
+  if (!user) throw new Error('sessão inválida')
+  req.user = { id: user.id, u: user.username }
+  return user
 }
-const optionalAuth = async (req) => { try { await req.jwtVerify() } catch {} }
+
+const auth = async (req, reply) => {
+  let user
+  try { user = await resolveSession(req) } catch { return reply.code(401).send({ error: 'Faça login para continuar.' }) }
+  if (user.banned) return reply.code(403).send({ error: BANNED_MESSAGE })
+}
+const optionalAuth = async (req) => { try { await resolveSession(req) } catch { req.user = null } }
 
 const now = () => Math.floor(Date.now() / 1000)
 const userById = db.prepare('SELECT * FROM users WHERE id = ?')
@@ -75,7 +89,7 @@ app.post('/auth/register', async (req, reply) => {
   const { lastInsertRowid } = db.prepare('INSERT INTO users (username, password_hash, passkey, email) VALUES (?, ?, ?, ?)')
     .run(username, await hashPassword(password), newPasskey(), email ? String(email).toLowerCase() : null)
   const user = userById.get(lastInsertRowid)
-  return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
+  return { token: sessionToken(user), user: profileOf(user) }
 })
 
 app.post('/auth/login', async (req, reply) => {
@@ -86,7 +100,7 @@ app.post('/auth/login', async (req, reply) => {
     return reply.code(401).send({ error: 'Usuário ou senha incorretos.' })
   }
   if (user.banned) return reply.code(403).send({ error: BANNED_MESSAGE })
-  return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
+  return { token: sessionToken(user), user: profileOf(user) }
 })
 
 app.get('/me', { preHandler: auth }, async (req, reply) => {
@@ -431,8 +445,8 @@ app.post('/stats', { preHandler: auth }, async (req) => {
       if (r.length > 0) setSize.run(clamp(r.length, Number.MAX_SAFE_INTEGER), ih)
       up += row.up; down += row.down; secs += row.secs
     }
-    db.prepare('UPDATE users SET uploaded = uploaded + ?, downloaded = downloaded + ?, seed_seconds = seed_seconds + ? WHERE id = ?')
-      .run(up, down, secs, req.user.id)
+    // Contador deste nó; o total do usuário é a soma de todos os super nós (replicado entre eles)
+    addStats(userById.get(req.user.id).username, { uploaded: up, downloaded: down, seedSeconds: secs })
     db.exec('COMMIT')
   } catch (err) {
     db.exec('ROLLBACK')
@@ -452,6 +466,20 @@ app.get('/activity', async () => db.prepare(`
       FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0 AND u.banned = 0
   ) ORDER BY created_at DESC LIMIT 30`).all())
 
+// ---------- Replicação entre super nós (só nós certificados pelo admin) ----------
+
+app.get('/node/sync', { preHandler: requireNode }, async (req) => exportChanges(Number(req.query.since) || 0))
+
+app.get('/node/file/:kind/:name', { preHandler: requireNode }, async (req, reply) => {
+  const file = readSyncFile(req.params.kind, req.params.name)
+  if (!file) return reply.code(404).send({ error: 'Arquivo não encontrado.' })
+  return reply.header('content-type', 'application/octet-stream').send(file)
+})
+
+// Status da replicação, para o painel do admin
+app.post('/admin/sync', { preHandler: adminOnly }, async () => syncOnce())
+
 startScraper()
 await startP2P()
+startNodeSync()
 await app.listen({ port: PORT, host: HOST })
