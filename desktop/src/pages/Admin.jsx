@@ -26,7 +26,7 @@ export default function Admin () {
   const tabs = [
     ['reports', '⚑ Denúncias'],
     ['hidden', '🙈 Ocultos'],
-    ...(isAdmin ? [['users', '👥 Usuários'], ['nodes', '🖧 Super nós']] : [])
+    ...(isAdmin ? [['users', '👥 Usuários'], ['nodes', '🖧 Super nós'], ['agent', '🤖 Agente']] : [])
   ]
 
   const run = (fn) => async (...args) => {
@@ -52,6 +52,7 @@ export default function Admin () {
       {tab === 'hidden' && <Hidden run={run} />}
       {tab === 'users' && isAdmin && <Users run={run} keyUnlocked={key.unlocked} setMessage={setMessage} />}
       {tab === 'nodes' && isAdmin && <Nodes run={run} keyUnlocked={key.unlocked} setMessage={setMessage} />}
+      {tab === 'agent' && isAdmin && <Agent run={run} setMessage={setMessage} />}
     </div>
   )
 }
@@ -303,6 +304,158 @@ function Nodes ({ run, keyUnlocked, setMessage }) {
         <label>URL pública<input value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))} placeholder="https://no1.seudominio.com" /></label>
         <button className="btn primary" disabled={!keyUnlocked || !form.pubkey || !form.url}>{keyUnlocked ? 'Autorizar super nó' : 'Desbloqueie a chave de admin'}</button>
       </form>
+    </div>
+  )
+}
+
+const SOURCE_TYPES = {
+  rss: { label: 'Feed RSS', placeholder: 'https://site.com/feed.xml', hint: 'Feed RSS/Atom com links .torrent ou magnet em cada item.' },
+  archive: { label: 'Internet Archive', placeholder: 'collection:feature_films AND language:portuguese', hint: 'Uma busca, ou a URL de uma busca ou coleção do archive.org.' },
+  link: { label: 'Link direto', placeholder: 'magnet:?xt=urn:btih:… ou https://…/arquivo.torrent', hint: 'Um magnet ou .torrent específico, postado uma vez.' }
+}
+const STATUS_LABELS = { posted: 'postado', skipped: 'ignorado', error: 'erro', preview: 'teste' }
+const STATUS_CLASS = { posted: 'seeding', skipped: 'waiting', error: 'paused', preview: 'downloading' }
+const EMPTY_SOURCE = { name: '', type: 'rss', url: '', category: 'auto', require_ptbr: true }
+const ago = (unixSeconds) => timeAgo(new Date(unixSeconds * 1000).toISOString().slice(0, 19).replace('T', ' '))
+
+/** AnonyBot: fontes que o admin cadastra, configuração e histórico do que o agente postou ou ignorou. */
+function Agent ({ run, setMessage }) {
+  const [data, setData] = useState(null)
+  const [settings, setSettings] = useState(null)
+  const [form, setForm] = useState(EMPTY_SOURCE)
+  const load = useCallback(() => api('/admin/agent').then(d => {
+    setData(d)
+    setSettings(s => s || d.settings)
+  }).catch(err => setMessage({ error: true, text: err.message })), [setMessage])
+  useEffect(() => { load() }, [load])
+  // Enquanto roda, atualiza o histórico a cada 3 s
+  useEffect(() => {
+    if (!data?.running) return
+    const timer = setTimeout(load, 3000)
+    return () => clearTimeout(timer)
+  }, [data, load])
+
+  const saveSettings = run(async (patch) => {
+    const next = await api('/admin/agent/settings', { method: 'PUT', body: { ...settings, ...patch } })
+    setSettings(next)
+    setMessage({ text: next.enabled ? `Agente ligado: roda a cada ${next.intervalMin} min${next.dryRun ? ' em modo teste' : ''}.` : 'Configurações salvas. O agente está desligado.' })
+  })
+  const start = run(async (sourceId) => {
+    await api('/admin/agent/run', { method: 'POST', body: { sourceId } })
+    setMessage({ text: settings.dryRun ? 'Rodando em modo teste: nada é postado, só avaliado.' : 'Agente rodando…' })
+    setTimeout(load, 500)
+  })
+  const addSource = run(async (e) => {
+    e.preventDefault()
+    await api('/admin/agent/sources', { method: 'POST', body: form })
+    setForm(EMPTY_SOURCE)
+    setMessage({ text: `Fonte "${form.name}" adicionada.` })
+    load()
+  })
+  const updateSource = run(async (s, patch) => { await api(`/admin/agent/sources/${s.id}`, { method: 'PATCH', body: patch }); load() })
+  const removeSource = run(async (s) => { await api(`/admin/agent/sources/${s.id}`, { method: 'DELETE' }); load() })
+  const clearLog = run(async () => { await api('/admin/agent/log', { method: 'DELETE' }); load() })
+
+  if (!data || !settings) return <div className="post skeleton" />
+  const type = SOURCE_TYPES[form.type]
+
+  return (
+    <div className="agent">
+      {!data.llm && (
+        <div className="banner">
+          <b>IA não configurada:</b> o agente usa só regras simples pelo nome (DUBLADO, DUAL, LEGENDADO…). Defina
+          <code>AGENT_API_KEY</code> no <code>server/.env</code> para ele classificar e escrever as descrições.
+        </div>
+      )}
+
+      <section className="card form">
+        <h3>🤖 {data.bot}</h3>
+        <p className="small muted">
+          Busca nas fontes abaixo, confere áudio ou legenda em português, escreve a descrição
+          {data.llm ? <> com a IA (<code>{data.model}</code>)</> : ' pelas regras do nome'}
+          {data.tmdb ? ', puxa capa e sinopse do TMDB' : ''} e posta como <Link to={`/u/${data.bot}`}>{data.bot}</Link>.
+          Conteúdo adulto nunca é postado pelo agente.
+        </p>
+        <div className="form-grid">
+          <label>Rodar a cada (min)<input type="number" min={10} max={1440} value={settings.intervalMin} onChange={e => setSettings(s => ({ ...s, intervalMin: e.target.value }))} /></label>
+          <label>Máximo de posts por rodada<input type="number" min={1} max={25} value={settings.maxPerRun} onChange={e => setSettings(s => ({ ...s, maxPerRun: e.target.value }))} /></label>
+        </div>
+        <label className="checkbox"><input type="checkbox" checked={settings.dryRun} onChange={e => setSettings(s => ({ ...s, dryRun: e.target.checked }))} /> Modo teste: avalia e mostra o que postaria, sem postar</label>
+        <div className="actions">
+          <button className="btn primary" onClick={() => saveSettings({ enabled: !settings.enabled })}>{settings.enabled ? '⏸ Desligar agente' : '▶ Ligar agente'}</button>
+          <button className="btn" onClick={() => saveSettings({})}>Salvar</button>
+          <button className="btn" disabled={data.running} onClick={() => start()}>{data.running ? 'Rodando…' : 'Rodar agora'}</button>
+          <span className="small muted">
+            {settings.enabled ? '● ligado' : '○ desligado'}
+            {data.lastRunAt && ` · última rodada ${ago(data.lastRunAt / 1000)}`}
+            {data.lastSummary && ` · ${data.lastSummary.posted} postados de ${data.lastSummary.examined} avaliados${data.lastSummary.errors ? `, ${data.lastSummary.errors} erros` : ''}`}
+          </span>
+        </div>
+      </section>
+
+      <h3>Fontes</h3>
+      <div className="admin-list">
+        {data.sources.length === 0 && <div className="empty-state"><div className="empty-icon">📡</div>Nenhuma fonte cadastrada. Adicione a primeira abaixo.</div>}
+        {data.sources.map(s => (
+          <div key={s.id} className="admin-row">
+            <div className="admin-row-main">
+              <span className="strong">{s.name}</span> <span className="chip">{SOURCE_TYPES[s.type]?.label || s.type}</span>
+              {' '}<span className="chip">{s.category === 'auto' ? 'canal automático' : CATEGORY_LABELS[s.category] || s.category}</span>
+              {!!s.require_ptbr && <span className="chip chip-p2p">PT-BR obrigatório</span>}
+              {!s.enabled && <span className="chip chip-ban">pausada</span>}
+              <div className="small"><code>{s.url.length > 90 ? `${s.url.slice(0, 90)}…` : s.url}</code></div>
+              {s.last_result && <div className="tiny muted">{s.last_result}{s.last_run_at && ` · ${ago(s.last_run_at)}`}</div>}
+            </div>
+            <button className="pill" disabled={data.running} onClick={() => start(s.id)}>Rodar</button>
+            <button className="pill" onClick={() => updateSource(s, { require_ptbr: !s.require_ptbr })}>{s.require_ptbr ? 'Aceitar sem PT-BR' : 'Exigir PT-BR'}</button>
+            <button className="pill" onClick={() => updateSource(s, { enabled: !s.enabled })}>{s.enabled ? 'Pausar' : 'Ativar'}</button>
+            <button className="pill danger" onClick={() => removeSource(s)}>Remover</button>
+          </div>
+        ))}
+      </div>
+
+      <form className="card form" onSubmit={addSource}>
+        <h3>Adicionar fonte</h3>
+        <div className="form-grid">
+          <label>Nome<input value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder="Ex.: Archive — filmes nacionais" /></label>
+          <label>Tipo
+            <select value={form.type} onChange={e => setForm(f => ({ ...f, type: e.target.value }))}>
+              {Object.entries(SOURCE_TYPES).map(([k, t]) => <option key={k} value={k}>{t.label}</option>)}
+            </select>
+          </label>
+        </div>
+        <label>{form.type === 'archive' ? 'Busca ou URL' : 'URL'}<input value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))} placeholder={type.placeholder} /></label>
+        <div className="small muted">{type.hint}</div>
+        <div className="form-grid">
+          <label>Canal
+            <select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}>
+              <option value="auto">Automático (a IA decide)</option>
+              {Object.entries(CATEGORY_LABELS).filter(([k]) => k !== 'adulto').map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+            </select>
+          </label>
+          <label className="checkbox"><input type="checkbox" checked={form.require_ptbr} onChange={e => setForm(f => ({ ...f, require_ptbr: e.target.checked }))} /> Filmes e séries só com áudio ou legenda PT-BR</label>
+        </div>
+        <button className="btn primary" disabled={!form.name.trim() || !form.url.trim()}>Adicionar fonte</button>
+      </form>
+
+      <div className="page-head">
+        <h3>Histórico</h3>
+        <button className="btn ghost small" onClick={clearLog}>Limpar testes e erros</button>
+      </div>
+      <div className="admin-list">
+        {data.log.length === 0 && <div className="empty-mini">Nada por aqui ainda. Rode o agente para ver o que ele encontra.</div>}
+        {data.log.map(l => (
+          <div key={l.id} className="admin-row">
+            <span className={`status ${STATUS_CLASS[l.status]}`}>{STATUS_LABELS[l.status] || l.status}</span>
+            <div className="admin-row-main">
+              {l.in_catalog && l.status === 'posted'
+                ? <Link to={`/t/${l.infohash}`} className="strong">{l.title}</Link>
+                : <span className="strong">{l.title || <span className="muted">(sem título)</span>}</span>}
+              <div className="tiny muted">{l.source_name || 'fonte removida'} · {ago(l.at)}{l.reason && ` · ${l.reason}`}</div>
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   )
 }

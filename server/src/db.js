@@ -180,3 +180,31 @@ for (const [table, column, ddl] of [
 ]) {
   if (!columns(table).includes(column)) db.exec(ddl)
 }
+
+// Agente uploader: fontes cadastradas pelo admin e o histórico do que ele já viu (dados locais do nó)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS agent_sources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    type         TEXT NOT NULL,                 -- rss | archive | link
+    url          TEXT NOT NULL,
+    category     TEXT NOT NULL DEFAULT 'auto',  -- auto = a IA decide
+    require_ptbr INTEGER NOT NULL DEFAULT 1,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    last_run_at  INTEGER,
+    last_result  TEXT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS agent_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id  INTEGER,
+    item_key   TEXT NOT NULL,                   -- guid/link do item na fonte
+    infohash   TEXT,
+    title      TEXT,
+    status     TEXT NOT NULL,                   -- posted | skipped | error | preview
+    reason     TEXT,
+    at         INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
+  );
+  CREATE INDEX IF NOT EXISTS agent_log_key ON agent_log(source_id, item_key);
+  CREATE INDEX IF NOT EXISTS agent_log_at ON agent_log(at);
+`)

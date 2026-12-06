@@ -15,6 +15,7 @@ import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
 import { addStats, exportChanges, readSyncFile, requireNode, startNodeSync, syncOnce } from './nodesync.js'
 import { backupNow, mirrors, startBackups } from './backup.js'
 import { IpRateLimiter } from '../../shared/p2p/ratelimit.js'
+import { SOURCE_TYPES, agentState, runAgent, saveAgentSettings, startAgent } from './agent.js'
 
 const PORT = Number(process.env.PORT || 4000)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -501,8 +502,74 @@ app.post('/admin/backup', { preHandler: adminOnly }, async () => backupNow())
 app.get('/admin/mirrors', { preHandler: adminOnly }, async () =>
   Object.entries(mirrors).map(([name, m]) => ({ name, enabled: m.enabled() })).concat([{ name: 'privado-cifrado', enabled: !!process.env.BACKUP_KEY }]))
 
+// ---------- Agente uploader (AnonyBot) ----------
+
+const sourceFields = (body = {}, current = {}) => {
+  const next = {
+    name: String(body.name ?? current.name ?? '').trim().slice(0, 80),
+    type: body.type ?? current.type,
+    url: String(body.url ?? current.url ?? '').trim().slice(0, 2000),
+    category: body.category ?? current.category ?? 'auto',
+    require_ptbr: (body.require_ptbr ?? current.require_ptbr ?? 1) ? 1 : 0,
+    enabled: (body.enabled ?? current.enabled ?? 1) ? 1 : 0
+  }
+  if (!next.name) throw Object.assign(new Error('Dê um nome à fonte.'), { statusCode: 400 })
+  if (!SOURCE_TYPES.includes(next.type)) throw Object.assign(new Error('Tipo de fonte inválido.'), { statusCode: 400 })
+  if (next.category !== 'auto' && !CATEGORIES.includes(next.category)) throw Object.assign(new Error('Canal inválido.'), { statusCode: 400 })
+  if (next.type !== 'archive' && !/^(https?:\/\/|magnet:\?)/.test(next.url)) throw Object.assign(new Error('URL inválida.'), { statusCode: 400 })
+  if (!next.url) throw Object.assign(new Error('Informe a URL ou a busca.'), { statusCode: 400 })
+  return next
+}
+
+app.get('/admin/agent', { preHandler: adminOnly }, async () => ({
+  ...agentState(),
+  sources: db.prepare('SELECT * FROM agent_sources ORDER BY id').all(),
+  log: db.prepare(`
+    SELECT l.*, s.name AS source_name, EXISTS (SELECT 1 FROM torrents t WHERE t.infohash = l.infohash) AS in_catalog
+    FROM agent_log l LEFT JOIN agent_sources s ON s.id = l.source_id
+    ORDER BY l.id DESC LIMIT 100`).all()
+}))
+
+app.put('/admin/agent/settings', { preHandler: adminOnly }, async (req) => saveAgentSettings(req.body || {}))
+
+app.post('/admin/agent/sources', { preHandler: adminOnly }, async (req) => {
+  const s = sourceFields(req.body)
+  const { lastInsertRowid } = db.prepare('INSERT INTO agent_sources (name, type, url, category, require_ptbr, enabled) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled)
+  return { id: Number(lastInsertRowid) }
+})
+
+app.patch('/admin/agent/sources/:id', { preHandler: adminOnly }, async (req, reply) => {
+  const current = db.prepare('SELECT * FROM agent_sources WHERE id = ?').get(req.params.id)
+  if (!current) return reply.code(404).send({ error: 'Fonte não encontrada.' })
+  const s = sourceFields(req.body, current)
+  db.prepare('UPDATE agent_sources SET name = ?, type = ?, url = ?, category = ?, require_ptbr = ?, enabled = ? WHERE id = ?')
+    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled, current.id)
+  return { ok: true }
+})
+
+app.delete('/admin/agent/sources/:id', { preHandler: adminOnly }, async (req) => {
+  db.prepare('DELETE FROM agent_log WHERE source_id = ?').run(req.params.id)
+  db.prepare('DELETE FROM agent_sources WHERE id = ?').run(req.params.id)
+  return { ok: true }
+})
+
+// Roda em segundo plano; o painel acompanha pelo GET /admin/agent
+app.post('/admin/agent/run', { preHandler: adminOnly }, async (req, reply) => {
+  if (agentState().running) return reply.code(409).send({ error: 'O agente já está rodando.' })
+  runAgent({ sourceId: req.body?.sourceId }).catch(err => console.error('[agente]', err.message))
+  return { started: true }
+})
+
+// Apaga os resultados do modo teste e os erros, para os itens serem avaliados de novo
+app.delete('/admin/agent/log', { preHandler: adminOnly }, async () => {
+  db.prepare("DELETE FROM agent_log WHERE status IN ('preview', 'error')").run()
+  return { ok: true }
+})
+
 startScraper()
 await startP2P()
 startNodeSync()
 startBackups()
+startAgent()
 await app.listen({ port: PORT, host: HOST })

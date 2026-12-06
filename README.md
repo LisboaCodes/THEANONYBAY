@@ -63,6 +63,20 @@ Antes de distribuir, coloque em `desktop/anonybay.config.json` a `adminPubkey` e
 - Denúncias "sem consentimento" e "menor de idade" ocultam o conteúdo na hora após 2 denúncias de pessoas diferentes.
 - Anti-spam: limite de eventos por chave (30/min, 400/h) em todos os nós e apps.
 
+## Agente uploader (AnonyBot)
+
+Em **🛡 Administração → 🤖 Agente** você cadastra as fontes: feeds RSS de torrents, buscas ou coleções do
+Internet Archive, ou um magnet ou `.torrent` direto. A cada rodada o agente faz o seguinte:
+
+1. Lê os itens novos e descarta os que já estão no catálogo, sem gastar IA.
+2. Usa a IA (`AGENT_API_KEY` no `server/.env`) para escolher o canal, conferir se tem áudio ou legenda
+   PT-BR (DUBLADO, DUAL, LEGENDADO, nacional) e escrever a descrição em português.
+3. Busca capa e sinopse no TMDB.
+4. Posta como **AnonyBot**, assinando com a chave dele (`server/data/agent-key.json`).
+
+Comece no **modo teste**, que mostra o que seria postado sem postar. Conteúdo adulto nunca é postado.
+Rode o agente em um só super nó, para não repetir o trabalho (e os tokens) nos outros.
+
 ## Limitações conhecidas
 
 - O ratio é informado pelo cliente (como em qualquer tracker privado), com limite de sanidade por relatório.
