@@ -55,6 +55,9 @@ const isTrustedModKey = (pubkey) => trust.isMod(pubkey)
 /** Aplica no banco o efeito de certificados e bans assinados pelo admin. */
 function applyAuthority (e) {
   if (e.pubkey !== adminPubkey()) return
+  // Certificado automático "user" emitido por este nó ao vincular uma chave nunca muda papéis
+  // (em modo desenvolvimento a chave do nó é a de admin, e isso rebaixaria a conta admin).
+  if (e.kind === 'cert' && e.content.role === 'user' && e.pubkey === serverIdentity.publicKey) return
   const owner = userKeyStmt.get(e.kind === 'cert' ? e.content.pubkey : e.content.target)
   if (!owner) return
   if (e.kind === 'cert' && ['user', 'mod', 'admin', 'revoked'].includes(e.content.role)) {
@@ -206,7 +209,10 @@ export function publishAsServer (kind, content) {
  * moderador/admin vêm de certificados assinados pela chave de admin.
  */
 export function issueCert (user, pubkey) {
-  return publishAsServer('cert', { pubkey, username: user.username, role: 'user' })
+  // Em modo desenvolvimento o nó é o admin: o certificado já carrega o papel real da conta,
+  // para a rede não mostrar o admin/moderadores como usuários comuns.
+  const role = devMode && ['mod', 'admin'].includes(user.role) ? user.role : 'user'
+  return publishAsServer('cert', { pubkey, username: user.username, role })
 }
 
 export async function startP2P () {
