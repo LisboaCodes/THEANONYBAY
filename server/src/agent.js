@@ -377,13 +377,14 @@ async function analyze (source, item, info) {
     adult: !!ai.adult || category === 'adulto',
     ptbrOk: PTBR_OK.includes(ai.ptbr),
     title: [base, ai.episode, ai.quality, PTBR_TAGS[ai.ptbr]].filter(Boolean).join(' '),
+    suffix: [ai.episode, ai.quality, PTBR_TAGS[ai.ptbr]].filter(Boolean).join(' '),
     description: String(ai.description || '').trim()
   }
 }
 
 /** Grava o post no catálogo assinado pela chave do bot e espalha pela rede. */
-async function publishAsBot ({ torrentFile, magnet, title, description, category, tmdb }) {
-  const content = await prepareTorrent({ torrentFile, magnet: torrentFile ? null : magnet, title, description, category, tmdb: tmdb ? { type: tmdb.type, id: tmdb.id } : null })
+async function publishAsBot ({ torrentFile, magnet, title, description, category, tmdb, cover }) {
+  const content = await prepareTorrent({ torrentFile, magnet: torrentFile ? null : magnet, title, description, category, tmdb: tmdb ? { type: tmdb.type, id: tmdb.id } : null, cover })
   // Passa pelo JSON como passaria pela rede (remove campos undefined antes de assinar)
   const event = signEvent(botIdentity, 'post', JSON.parse(JSON.stringify(content)))
   if (!gossip.publish(event)) throw new Error('A rede recusou o post (limite anti-spam?).')
@@ -449,6 +450,7 @@ export async function previewLink (url) {
     fileCount: info.files?.length ?? null,
     files: (info.files || []).slice(0, 15),
     title: a.title,
+    suffix: a.suffix,
     category: a.category,
     ptbr: a.ai.ptbr,
     ptbrOk: a.ptbrOk,
@@ -458,8 +460,22 @@ export async function previewLink (url) {
   }
 }
 
-/** Posta como AnonyBot o link analisado, com os campos que o admin revisou na prévia. */
-export async function postLink ({ url, title, category, description, tmdb }) {
+const MAX_COVER_BYTES = 3 * 1024 * 1024
+
+/** Baixa uma imagem de capa (o post guarda uma cópia, para a capa não sumir se o link cair). */
+async function downloadCover (url) {
+  if (!/^https?:\/\//.test(url)) throw linkError('A URL da capa precisa começar com http:// ou https://.')
+  const res = await fetchWithTimeout(url)
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.length > MAX_COVER_BYTES) throw linkError('A capa pode ter no máximo 3 MB.')
+  return buf.toString('base64')
+}
+
+/**
+ * Posta como AnonyBot o link analisado, com os campos que o admin revisou na prévia.
+ * Capa: `cover` (arquivo enviado, base64) ou `coverUrl` (baixada aqui); sem nenhuma, fica a do TMDB.
+ */
+export async function postLink ({ url, title, category, description, tmdb, cover, coverUrl }) {
   ensureBotAccount()
   const [item] = await readLink({ url: String(url || '') })
   const { torrentFile } = await loadTorrent(item)
@@ -470,7 +486,8 @@ export async function postLink ({ url, title, category, description, tmdb }) {
     title: String(title || '').trim(),
     description: [String(description || '').trim(), `Postado pelo ${BOT_NAME}.`].filter(Boolean).join('\n\n'),
     category,
-    tmdb: tmdb?.id ? tmdb : null
+    tmdb: tmdb?.id ? tmdb : null,
+    cover: cover || (coverUrl && coverUrl !== tmdb?.poster ? await downloadCover(coverUrl) : undefined)
   })
   logStmt.run(null, item.key.slice(0, 1000), content.infohash, content.title.slice(0, 300), 'posted', 'link colado')
   return { infohash: content.infohash, title: content.title }

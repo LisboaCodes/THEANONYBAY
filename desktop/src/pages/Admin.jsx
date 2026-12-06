@@ -5,6 +5,8 @@ import { useAuth } from '../lib/auth.jsx'
 import { bytes, ratio, timeAgo, CATEGORY_LABELS } from '../lib/format.js'
 import { REPORT_KINDS } from '../components/ReportForm.jsx'
 import Poster from '../components/Poster.jsx'
+import TmdbPicker from '../components/TmdbPicker.jsx'
+import { bytesToBase64, fileToBytes } from '../lib/torrent.js'
 
 const kindLabel = (kind) => REPORT_KINDS.find(k => k[0] === kind)?.[1] || kind
 
@@ -341,6 +343,10 @@ function LinkPoster ({ run, setMessage }) {
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState(null)
   const [form, setForm] = useState(null)
+  const [tmdb, setTmdb] = useState(null)
+  const [coverFile, setCoverFile] = useState(null) // { base64, dataUrl, name }
+  const [showTmdb, setShowTmdb] = useState(false)
+  const [showFiles, setShowFiles] = useState(false)
   const set = (key) => (e) => setForm(f => ({ ...f, [key]: e.target.value }))
 
   const analyze = run(async (e) => {
@@ -350,16 +356,50 @@ function LinkPoster ({ run, setMessage }) {
     try {
       const p = await api('/admin/agent/preview', { method: 'POST', body: { url: url.trim() } })
       setPreview(p)
-      setForm({ title: p.title, category: p.category, description: p.description })
+      setTmdb(p.tmdb)
+      setCoverFile(null)
+      setShowTmdb(false)
+      setShowFiles(false)
+      setForm({ title: p.title, category: p.category, description: p.description, coverUrl: p.tmdb?.poster || '' })
     } finally {
       setBusy(false)
     }
   })
 
+  // Outro resultado do TMDB: troca o nome-base do título (mantendo episódio, qualidade e a tag PT-BR) e a capa
+  const pickTmdb = (r) => {
+    setTmdb(r ? { type: r.type, id: r.id, poster: r.poster, overview: r.overview, year: r.year } : null)
+    if (!r) return
+    setForm(f => ({
+      ...f,
+      title: [`${r.title}${r.year ? ` (${r.year})` : ''}`, preview.suffix].filter(Boolean).join(' '),
+      coverUrl: coverFile ? f.coverUrl : (r.poster || f.coverUrl)
+    }))
+  }
+
+  const pickCoverFile = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (file.size > 3 * 1024 * 1024) return setMessage({ error: true, text: 'A capa pode ter no máximo 3 MB.' })
+    setCoverFile({ base64: bytesToBase64(await fileToBytes(file)), dataUrl: URL.createObjectURL(file), name: file.name })
+  }
+
   const post = run(async () => {
     setBusy(true)
     try {
-      const done = await api('/admin/agent/post', { method: 'POST', body: { url: preview.url, ...form, tmdb: preview.tmdb } })
+      const done = await api('/admin/agent/post', {
+        method: 'POST',
+        body: {
+          url: preview.url,
+          title: form.title,
+          category: form.category,
+          description: form.description,
+          tmdb,
+          cover: coverFile?.base64,
+          coverUrl: coverFile ? undefined : form.coverUrl.trim() || undefined
+        }
+      })
       setMessage({ text: <>Postado como AnonyBot: <Link to={`/t/${done.infohash}`}>{done.title}</Link></> })
       setPreview(null)
       setUrl('')
@@ -368,10 +408,12 @@ function LinkPoster ({ run, setMessage }) {
     }
   })
 
+  const coverShown = coverFile?.dataUrl || form?.coverUrl.trim() || null
+
   return (
     <section className="card form">
       <h3>🤖 Postar por link</h3>
-      <p className="small muted">Cole um magnet ou o link de um arquivo .torrent. A IA monta título, canal e descrição, o TMDB traz a capa, e você revisa antes de postar.</p>
+      <p className="small muted">Cole um magnet ou o link de um arquivo .torrent. A IA monta título, canal e descrição, o TMDB traz a capa, e você revisa tudo antes de postar.</p>
       <form className="link-row" onSubmit={analyze}>
         <input value={url} onChange={e => setUrl(e.target.value)} placeholder="magnet:?xt=urn:btih:…   ou   https://…/arquivo.torrent" />
         <button className="btn primary" disabled={busy || !url.trim()}>{busy && !preview ? 'Analisando…' : 'Ver prévia'}</button>
@@ -379,23 +421,57 @@ function LinkPoster ({ run, setMessage }) {
 
       {preview && form && (
         <div className="link-preview">
-          <Poster url={preview.tmdb?.poster} title={form.title} className="link-preview-poster" />
+          <div className="link-preview-side">
+            <Poster key={coverShown || 'sem-capa'} url={coverShown} title={form.title} className="link-preview-poster" />
+            <label className="btn small">
+              <input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={pickCoverFile} />
+              Enviar capa
+            </label>
+            {coverFile && <button className="btn small ghost" onClick={() => setCoverFile(null)}>Usar a URL</button>}
+          </div>
           <div className="link-preview-body">
             <div className="chips">
               <span className={`chip ${preview.ptbrOk ? 'chip-p2p' : preview.video ? 'chip-ban' : ''}`}>{PTBR_LABELS[preview.ptbr] || preview.ptbr}</span>
               {preview.size && <span className="chip">{bytes(preview.size)}</span>}
               {preview.fileCount != null && <span className="chip">{preview.fileCount} arquivo{preview.fileCount === 1 ? '' : 's'}</span>}
-              {preview.tmdb ? <span className="chip chip-star">TMDB ✓</span> : <span className="chip">sem TMDB</span>}
+              {tmdb ? <span className="chip chip-star">TMDB #{tmdb.id}</span> : <span className="chip">sem TMDB</span>}
             </div>
             {preview.video && !preview.ptbrOk && <div className="warn small">Não achei áudio nem legenda em português nesse torrent.</div>}
+
             <label>Título<input value={form.title} onChange={set('title')} /></label>
-            <label>Canal
-              <select value={form.category} onChange={set('category')}>
-                {Object.entries(CATEGORY_LABELS).filter(([k]) => k !== 'adulto').map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-              </select>
-            </label>
+            <div className="form-grid">
+              <label>Canal
+                <select value={form.category} onChange={set('category')}>
+                  {Object.entries(CATEGORY_LABELS).filter(([k]) => k !== 'adulto').map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                </select>
+              </label>
+              <label>Capa (URL da imagem)
+                <input value={coverFile ? `arquivo: ${coverFile.name}` : form.coverUrl} disabled={!!coverFile} onChange={set('coverUrl')} placeholder="https://…/capa.jpg" />
+              </label>
+            </div>
             <label>Descrição<textarea rows={4} value={form.description} onChange={set('description')} /></label>
-            {preview.tmdb?.overview && <div className="small muted">Sinopse do TMDB (aparece no post): {preview.tmdb.overview}</div>}
+            {tmdb?.overview && <div className="small muted">Sinopse do TMDB (aparece no post): {tmdb.overview}</div>}
+
+            <button className="section-toggle" onClick={() => setShowTmdb(s => !s)}>{showTmdb ? '▾' : '▸'} Trocar filme/série no TMDB</button>
+            {showTmdb && (
+              <div>
+                <TmdbPicker guessName={preview.name || form.title} selected={tmdb} onSelect={pickTmdb} />
+                {tmdb && <button className="btn small ghost" onClick={() => setTmdb(null)}>Postar sem TMDB</button>}
+              </div>
+            )}
+
+            {preview.files?.length > 0 && (
+              <>
+                <button className="section-toggle" onClick={() => setShowFiles(s => !s)}>{showFiles ? '▾' : '▸'} Arquivos do torrent ({preview.fileCount})</button>
+                {showFiles && (
+                  <ul className="files">
+                    {preview.files.map(f => <li key={f.path}><span>{f.path}</span><span className="muted">{bytes(f.length)}</span></li>)}
+                    {preview.fileCount > preview.files.length && <li className="muted">+ {preview.fileCount - preview.files.length} arquivos</li>}
+                  </ul>
+                )}
+              </>
+            )}
+
             <div className="actions">
               <button className="btn primary" disabled={busy || form.title.trim().length < 2} onClick={post}>{busy ? 'Postando…' : 'Postar como AnonyBot'}</button>
               <button className="btn ghost" onClick={() => setPreview(null)}>Cancelar</button>

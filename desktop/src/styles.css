@@ -557,3 +557,5 @@ label.btn.small { font-size: 12px; }
 .np-loading { background: #0009; pointer-events: none; }
 .nplayer .player-flash { z-index: 3; }
 .player-hint { margin-top: 8px; }
+.link-preview-side { display: flex; flex-direction: column; gap: 8px; align-items: stretch; flex-shrink: 0; width: 130px; }
+.link-preview-side .btn { text-align: center; justify-content: center; }
