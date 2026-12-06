@@ -389,6 +389,23 @@ label.btn.small { font-size: 12px; }
 .table th { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
 .table tbody tr:hover { background: var(--surface-2); }
 
+/* ---------- Administração ---------- */
+.key-card { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; }
+.key-card-text { flex: 1 1 320px; }
+.key-card input[type=password] { width: 200px; }
+.key-card.unlocked { justify-content: space-between; border-color: #2f7d3260; background: linear-gradient(90deg, #2f7d3212, transparent), var(--surface); }
+.admin-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.admin-row { display: flex; align-items: center; gap: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; }
+.admin-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.admin-row-actions { display: flex; gap: 6px; }
+.admin-search { margin-bottom: 12px; max-width: 420px; }
+.table-card { padding: 4px 8px; overflow-x: auto; }
+.admin-cell-actions { white-space: nowrap; text-align: right; }
+.admin-cell-actions .pill { margin-left: 6px; }
+.row-banned td { opacity: .6; }
+.chip-ban { background: #c0392b1f; color: var(--danger); margin-left: 6px; }
+.nodes .banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
 /* ---------- Login ---------- */
 .login { display: grid; grid-template-columns: 1.2fr 1fr; gap: 56px; align-items: center; max-width: 1040px; margin: 0 auto; height: 100vh; overflow-y: auto; padding: 40px; }
 .login::before { content: ''; position: fixed; inset: 0; background: radial-gradient(60% 60% at 15% 20%, #8a4f1d22, transparent 60%), radial-gradient(50% 50% at 90% 90%, #c78a3c14, transparent 60%); pointer-events: none; z-index: -1; }

@@ -3,15 +3,22 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TorrentEngine } from './engine.js'
 import { P2PNode } from './p2p.js'
+import { AdminSession } from './admin.js'
+import fs from 'node:fs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const API_URL = process.env.API_URL || 'http://127.0.0.1:4000'
+// Configuração embutida no app: chave de admin (raiz de confiança) e super nós iniciais
+const appConfig = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'anonybay.config.json'), 'utf8')) } catch { return {} }
+})()
+const API_URL = process.env.API_URL || appConfig.nodes?.[0] || 'http://127.0.0.1:4000'
 const DEV_SERVER_URL = 'http://localhost:5173'
 
 let win = null
 let tray = null
 let engine = null
 let p2p = null
+let admin = null
 let quitting = false
 let trayHintShown = false
 
@@ -119,7 +126,16 @@ function registerIpc () {
 
   // Rede P2P
   handle('p2p:status', () => p2p.status())
-  handle('p2p:setServerPubkey', (pubkey) => p2p.setServerPubkey(pubkey))
+  handle('p2p:setAdminPubkey', (pubkey) => p2p.setAdminPubkey(pubkey))
+  handle('app:config', () => ({ adminPubkey: appConfig.adminPubkey || null, nodes: appConfig.nodes || [API_URL] }))
+  // O app troca de super nó quando um cai; as estatísticas de seed acompanham
+  handle('app:apiBase', (url) => { if (/^https?:\/\//.test(url)) engine.apiUrl = url.replace(/\/$/, '') })
+
+  // Chave de admin (pendrive)
+  handle('admin:status', () => admin.status())
+  handle('admin:unlock', (fileText, passphrase) => admin.unlock(fileText, passphrase))
+  handle('admin:lock', () => admin.lock())
+  handle('admin:publish', (kind, content) => admin.publish(kind, content))
   handle('p2p:publish', (kind, content) => p2p.publish(kind, content))
   handle('p2p:ingest', (events) => p2p.ingest(events))
   handle('p2p:linkProof', (userId) => p2p.linkProof(userId))
@@ -136,9 +152,11 @@ app.whenReady().then(() => {
   })
   p2p = new P2PNode({
     dir: path.join(app.getPath('userData'), 'p2p'),
+    builtinAdmin: appConfig.adminPubkey,
     onStatus: (status) => win?.webContents.send('p2p:status', status)
   })
   p2p.start().catch(err => console.error('[p2p]', err.message))
+  admin = new AdminSession({ p2p })
   registerIpc()
   createWindow()
   createTray()

@@ -8,13 +8,24 @@ import { newPasskey } from './util.js'
 import { torrentFilePath } from './tracker.js'
 import { generateIdentity, signEvent, verifyEvent } from '../../shared/p2p/events.js'
 import { Gossip } from '../../shared/p2p/gossip.js'
+import { Trust } from '../../shared/p2p/trust.js'
+import { configuredAdminPubkey } from './config.js'
 
-// ---------- Identidade do servidor (é também a chave da conta admin) ----------
+// ---------- Identidade deste super nó ----------
 
 const keyFile = path.join(dataDir, 'server-key.json')
 export const serverIdentity = fs.existsSync(keyFile)
   ? JSON.parse(fs.readFileSync(keyFile, 'utf8'))
   : (() => { const id = generateIdentity(); fs.writeFileSync(keyFile, JSON.stringify(id)); return id })()
+
+// Raiz de confiança: a chave de admin (pendrive). Sem ela configurada, modo desenvolvimento:
+// a chave do próprio nó faz o papel de admin.
+export const devMode = !configuredAdminPubkey()
+export const adminPubkey = () => configuredAdminPubkey() || serverIdentity.publicKey
+export const trust = new Trust(adminPubkey)
+for (const { json } of db.prepare("SELECT json FROM events WHERE kind IN ('cert', 'ban') ORDER BY created_at").all()) {
+  trust.ingest(JSON.parse(json))
+}
 
 // ---------- Contas x chaves ----------
 
@@ -38,11 +49,20 @@ export function linkKey (userId, pubkey) {
     .run(pubkey, userId)
 }
 
-/** Chaves cujos eventos de moderação valem: o servidor e as chaves de mods/admins. */
-function isTrustedModKey (pubkey) {
-  if (pubkey === serverIdentity.publicKey) return true
-  const user = userKeyStmt.get(pubkey) && userForPubkey(pubkey)
-  return user?.role === 'mod' || user?.role === 'admin'
+/** Eventos de moderação valem do admin, de moderadores certificados e de super nós certificados. */
+const isTrustedModKey = (pubkey) => trust.isMod(pubkey)
+
+/** Aplica no banco o efeito de certificados e bans assinados pelo admin. */
+function applyAuthority (e) {
+  if (e.pubkey !== adminPubkey()) return
+  const owner = userKeyStmt.get(e.kind === 'cert' ? e.content.pubkey : e.content.target)
+  if (!owner) return
+  if (e.kind === 'cert' && ['user', 'mod', 'admin', 'revoked'].includes(e.content.role)) {
+    const role = e.content.role === 'revoked' ? 'user' : e.content.role
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, owner.user_id)
+  } else if (e.kind === 'ban') {
+    db.prepare('UPDATE users SET banned = ? WHERE id = ?').run(e.content.active ? 1 : 0, owner.user_id)
+  }
 }
 
 // ---------- Aplicação dos eventos no catálogo ----------
@@ -134,8 +154,12 @@ const appliers = {
     if (keys.length) db.prepare(`UPDATE torrents SET ${keys.map(k => `${k} = :${k}`).join(', ')} WHERE infohash = :target`).run({ ...fields, target })
   },
 
-  cert () {} // certificados são emitidos pelo servidor; só ficam guardados para os outros peers
+  // Certificados e bans: entram na cadeia de confiança; os do admin também mudam papéis/ban no banco
+  cert (e) { trust.ingest(e); applyAuthority(e) },
+  ban (e) { trust.ingest(e); applyAuthority(e) }
 }
+
+const AUTHORITY_KINDS = new Set(['mod', 'cert', 'ban'])
 
 // ---------- Store usado pelo gossip ----------
 
@@ -150,11 +174,12 @@ export const store = {
   count: () => db.prepare('SELECT COUNT(*) AS n FROM events').get().n,
   add (e) {
     if (!e?.id || hasStmt.get(e.id) || !verifyEvent(e)) return false
+    if (trust.isBanned(e.pubkey)) return false // banidos pelo admin não publicam mais nada
     db.exec('BEGIN')
     try {
       insertStmt.run(e.id, e.pubkey, e.kind, e.created_at, JSON.stringify(e))
-      // A moderação não cria conta para chaves desconhecidas (isTrustedModKey cuida disso)
-      appliers[e.kind](e, e.kind === 'mod' || e.kind === 'cert' ? null : userForPubkey(e.pubkey))
+      // Eventos de autoridade não criam conta para chaves desconhecidas (a confiança é checada no applier)
+      appliers[e.kind](e, AUTHORITY_KINDS.has(e.kind) ? null : userForPubkey(e.pubkey))
       db.exec('COMMIT')
       return true
     } catch (err) {
@@ -176,15 +201,21 @@ export function publishAsServer (kind, content) {
   return event
 }
 
-/** Emite o certificado "esta chave é este usuário", que qualquer peer consegue verificar. */
+/**
+ * Emite o certificado "esta chave é este usuário". Um nó só certifica o papel "user";
+ * moderador/admin vêm de certificados assinados pela chave de admin.
+ */
 export function issueCert (user, pubkey) {
-  return publishAsServer('cert', { pubkey, username: user.username, role: user.role })
+  return publishAsServer('cert', { pubkey, username: user.username, role: 'user' })
 }
 
 export async function startP2P () {
-  // A chave do servidor é a chave da conta admin
+  // A chave de admin (ou a do nó, em modo desenvolvimento) assina pela conta admin
   const admin = db.prepare("SELECT * FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get()
-  if (admin && !userKeyStmt.get(serverIdentity.publicKey)) linkKey(admin.id, serverIdentity.publicKey)
+  if (admin && !userKeyStmt.get(adminPubkey())) linkKey(admin.id, adminPubkey())
+  if (devMode) console.warn('[p2p] MODO DESENVOLVIMENTO: nenhuma chave de admin configurada (rode `npm run admin -- keygen`).')
+  else if (!trust.isNode(serverIdentity.publicKey)) console.warn('[p2p] Este nó ainda não foi certificado pelo admin (rode `npm run admin -- certify-node`).')
   gossip.on('peers', n => console.log(`[p2p] ${n} peer(s) conectado(s)`))
+  if (process.env.P2P_DISABLED) return console.warn('[p2p] rede P2P desligada (P2P_DISABLED).')
   await gossip.start()
 }

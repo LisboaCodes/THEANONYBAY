@@ -28,10 +28,20 @@ contextBridge.exposeInMainWorld('anony', {
   openExternalPlayer: (infoHash) => call('player:external', infoHash),
   pick: (kind) => call('dialog:pick', kind),
   onProfile: subscribe('profile'),
+  config: () => call('app:config'),
+  setApiBase: (url) => call('app:apiBase', url),
+
+  // Chave de admin (arquivo do pendrive, decifrado só na memória do app)
+  admin: {
+    status: () => call('admin:status'),
+    unlock: (fileText, passphrase) => call('admin:unlock', fileText, passphrase),
+    lock: () => call('admin:lock'),
+    publish: (kind, content) => call('admin:publish', kind, content)
+  },
 
   p2p: {
     status: () => call('p2p:status'),
-    setServerPubkey: (pubkey) => call('p2p:setServerPubkey', pubkey),
+    setAdminPubkey: (pubkey) => call('p2p:setAdminPubkey', pubkey),
     publish: (kind, content) => call('p2p:publish', kind, content),
     ingest: (events) => call('p2p:ingest', events),
     linkProof: (userId) => call('p2p:linkProof', userId),

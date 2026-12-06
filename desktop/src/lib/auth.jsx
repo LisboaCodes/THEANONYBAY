@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { api, getToken, setToken } from './api.js'
+import { addNodes, api, getToken, setToken } from './api.js'
 
 const AuthContext = createContext(null)
 
@@ -11,7 +11,9 @@ async function linkP2PIdentity (me) {
   const p2p = window.anony?.p2p
   if (!p2p) return
   const config = await api('/config')
-  await p2p.setServerPubkey(config.serverPubkey)
+  // Em produção a chave de admin vem embutida no app; a do nó só vale em modo desenvolvimento
+  await p2p.setAdminPubkey(config.adminPubkey)
+  addNodes(config.nodes?.map(n => n.url))
   const { cert } = await api('/me/key', { method: 'POST', body: await p2p.linkProof(me.id) })
   await p2p.ingest(cert)
 }
@@ -53,12 +55,12 @@ export function AuthProvider ({ children }) {
   // (mescla para não perder campos privados como announceUrl, que só vêm de /me)
   useEffect(() => window.anony?.onProfile((profile) => setUser(prev => prev && { ...prev, ...profile })), [])
 
-  const startSession = async (path, username, password) => {
-    applySession(await api(path, { method: 'POST', body: { username, password } }))
+  const startSession = async (path, username, password, email) => {
+    applySession(await api(path, { method: 'POST', body: { username, password, email: email || undefined } }))
     await refresh()
   }
   const login = (username, password) => startSession('/auth/login', username, password)
-  const register = (username, password) => startSession('/auth/register', username, password)
+  const register = (username, password, email) => startSession('/auth/register', username, password, email)
 
   return (
     <AuthContext.Provider value={{ user, setUser, loading, login, register, logout, refresh }}>

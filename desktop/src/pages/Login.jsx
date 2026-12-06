@@ -7,6 +7,7 @@ export default function Login () {
   const [mode, setMode] = useState('login')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [email, setEmail] = useState('')
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
 
@@ -15,7 +16,8 @@ export default function Login () {
     setBusy(true)
     setError(null)
     try {
-      await (mode === 'login' ? login : register)(username, password)
+      if (mode === 'login') await login(username, password)
+      else await register(username, password, email)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -50,6 +52,12 @@ export default function Login () {
           <input type="password" value={password} onChange={e => setPassword(e.target.value)}
             autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
         </label>
+        {mode === 'register' && (
+          <label>
+            E-mail <span className="small muted">(opcional, só a administração vê)</span>
+            <input type="email" value={email} onChange={e => setEmail(e.target.value)} autoComplete="email" />
+          </label>
+        )}
         {mode === 'register' && <p className="small muted">Ao criar a conta você concorda com as regras de seed e de conteúdo da comunidade.</p>}
         {error && <div className="error">{error}</div>}
         <button className="btn primary" disabled={busy}>{mode === 'login' ? 'Entrar' : 'Criar conta'}</button>

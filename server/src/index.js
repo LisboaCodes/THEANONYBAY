@@ -10,7 +10,7 @@ import { tmdbEnabled, searchTmdb, tmdbDetails, guessFromName } from './tmdb.js'
 import {
   tracker, failure, swarmOf, announceUrl, personalizedMagnet, personalizedTorrentFile, startScraper
 } from './tracker.js'
-import { gossip, issueCert, linkKey, publishAsServer, serverIdentity, startP2P, store } from './p2p.js'
+import { adminPubkey, devMode, gossip, issueCert, linkKey, publishAsServer, serverIdentity, startP2P, store, trust } from './p2p.js'
 import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
 
 const PORT = Number(process.env.PORT || 4000)
@@ -31,8 +31,11 @@ app.setErrorHandler((err, req, reply) => {
   reply.code(status).send({ error: status >= 500 && !err.statusCode ? 'Erro interno no servidor.' : err.message, infohash: err.infohash })
 })
 
+const BANNED_MESSAGE = 'Esta conta foi banida pela administração da comunidade.'
+
 const auth = async (req, reply) => {
   try { await req.jwtVerify() } catch { return reply.code(401).send({ error: 'Faça login para continuar.' }) }
+  if (userById.get(req.user.id)?.banned) return reply.code(403).send({ error: BANNED_MESSAGE })
 }
 const optionalAuth = async (req) => { try { await req.jwtVerify() } catch {} }
 
@@ -45,25 +48,32 @@ const isMod = (user) => user?.role === 'mod' || user?.role === 'admin'
 app.get('/config', async () => ({
   tmdb: tmdbEnabled(),
   categories: CATEGORIES,
-  serverPubkey: serverIdentity.publicKey, // raiz de confiança: certificados e moderação assinados por ela
+  adminPubkey: adminPubkey(), // raiz de confiança da rede (chave de admin do pendrive)
+  nodePubkey: serverIdentity.publicKey, // chave deste super nó (o admin a certifica)
+  nodeCertified: trust.isNode(serverIdentity.publicKey),
+  devMode,
+  nodes: trust.nodes(), // super nós autorizados pelo admin = lista de failover
   p2p: gossip.status()
 }))
 
 // ---------- Autenticação ----------
 
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/
+
 app.post('/auth/register', async (req, reply) => {
-  const { username, password } = req.body || {}
+  const { username, password, email } = req.body || {}
   if (!/^[a-zA-Z0-9_]{3,20}$/.test(username || '')) {
     return reply.code(400).send({ error: 'Nome de usuário: 3 a 20 caracteres (letras, números ou _).' })
   }
   if (typeof password !== 'string' || password.length < 8) {
     return reply.code(400).send({ error: 'A senha precisa ter pelo menos 8 caracteres.' })
   }
+  if (email && !EMAIL_RE.test(email)) return reply.code(400).send({ error: 'E-mail inválido.' })
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
     return reply.code(409).send({ error: 'Esse nome de usuário já existe.' })
   }
-  const { lastInsertRowid } = db.prepare('INSERT INTO users (username, password_hash, passkey) VALUES (?, ?, ?)')
-    .run(username, await hashPassword(password), newPasskey())
+  const { lastInsertRowid } = db.prepare('INSERT INTO users (username, password_hash, passkey, email) VALUES (?, ?, ?, ?)')
+    .run(username, await hashPassword(password), newPasskey(), email ? String(email).toLowerCase() : null)
   const user = userById.get(lastInsertRowid)
   return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
 })
@@ -71,9 +81,11 @@ app.post('/auth/register', async (req, reply) => {
 app.post('/auth/login', async (req, reply) => {
   const { username, password } = req.body || {}
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username || '')
-  if (!user || !(await verifyPassword(password || '', user.password_hash))) {
+  // Contas anon_ (criadas a partir da rede P2P) não têm senha
+  if (!user || user.password_hash === '!' || !(await verifyPassword(password || '', user.password_hash))) {
     return reply.code(401).send({ error: 'Usuário ou senha incorretos.' })
   }
+  if (user.banned) return reply.code(403).send({ error: BANNED_MESSAGE })
   return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
 })
 
@@ -134,7 +146,7 @@ app.get('/users/:username', async (req, reply) => {
 })
 
 app.get('/leaderboard', async () => {
-  const rows = db.prepare('SELECT * FROM users ORDER BY uploaded DESC, seed_seconds DESC LIMIT 25').all()
+  const rows = db.prepare('SELECT * FROM users WHERE banned = 0 ORDER BY uploaded DESC, seed_seconds DESC LIMIT 25').all()
   return rows.map(profileOf)
 })
 
@@ -153,7 +165,7 @@ const torrentSummarySql = `
          (SELECT COUNT(*) FROM peer_stats p WHERE p.infohash = t.infohash AND p.seeding = 1 AND p.last_seen > :online) AS members_seeding,
          (SELECT COUNT(*) FROM peer_stats p WHERE p.infohash = t.infohash AND p.seeding = 0 AND p.last_seen > :online) AS members_leeching
   FROM torrents t LEFT JOIN users u ON u.id = t.uploader_id
-  WHERE t.hidden = 0`
+  WHERE t.hidden = 0 AND COALESCE(u.banned, 0) = 0`
 
 const withSwarm = (row) => {
   const { scrape_seeders: _s, scrape_leechers: _l, ...rest } = row
@@ -190,7 +202,6 @@ app.post('/events', async (req, reply) => {
   let accepted = 0
   for (const e of events.slice(0, 100)) {
     if (store.has(e?.id)) { accepted++; continue }
-    if (e?.kind === 'mod' || e?.kind === 'cert') continue // só o próprio servidor emite pela API
     if (gossip.publish(e)) accepted++
   }
   if (!accepted && events.length) return reply.code(400).send({ error: 'Evento inválido.' })
@@ -207,7 +218,7 @@ app.get('/torrents/:infohash', { preHandler: optionalAuth }, async (req, reply) 
   const me = req.user ? userById.get(req.user.id) : null
   const comments = db.prepare(`
     SELECT c.id, c.body, c.video_time, c.created_at, u.username, u.role FROM comments c
-    JOIN users u ON u.id = c.user_id WHERE c.infohash = ? ORDER BY c.created_at ASC`).all(ih)
+    JOIN users u ON u.id = c.user_id WHERE c.infohash = ? AND u.banned = 0 ORDER BY c.created_at ASC`).all(ih)
   const myRating = me
     ? db.prepare('SELECT score FROM ratings WHERE infohash = ? AND user_id = ?').get(ih, me.id)?.score ?? null
     : null
@@ -349,6 +360,45 @@ app.post('/mod/torrents/:infohash/hide', { preHandler: modOnly }, async (req) =>
   return { ok: true }
 })
 
+app.post('/mod/reports/:id/resolve', { preHandler: modOnly }, async (req) => {
+  db.prepare('UPDATE reports SET resolved = 1 WHERE id = ?').run(Number(req.params.id))
+  return { ok: true }
+})
+
+app.get('/mod/hidden', { preHandler: modOnly }, async () => db.prepare(`
+  SELECT t.infohash, t.title, t.category, t.created_at, u.username AS uploader FROM torrents t
+  LEFT JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 1 ORDER BY t.created_at DESC`).all())
+
+// ---------- Administração (dados privados: só o admin) ----------
+
+const adminOnly = async (req, reply) => {
+  await auth(req, reply)
+  if (reply.sent) return
+  if (userById.get(req.user.id)?.role !== 'admin') return reply.code(403).send({ error: 'Apenas o admin.' })
+}
+
+app.get('/admin/users', { preHandler: adminOnly }, async (req) => {
+  const q = String(req.query.q || '')
+  const users = db.prepare(`
+    SELECT u.id, u.username, u.email, u.role, u.banned, u.uploaded, u.downloaded, u.seed_seconds, u.created_at,
+           (u.password_hash = '!') AS p2p_only,
+           (SELECT COUNT(*) FROM torrents t WHERE t.uploader_id = u.id) AS uploads,
+           (SELECT GROUP_CONCAT(pubkey) FROM user_keys k WHERE k.user_id = u.id) AS pubkeys
+    FROM users u WHERE (:q = '' OR u.username LIKE '%' || :q || '%' OR u.email LIKE '%' || :q || '%')
+    ORDER BY u.created_at DESC LIMIT 200`).all({ q })
+  return users.map(u => ({ ...u, pubkeys: u.pubkeys ? u.pubkeys.split(',') : [], banned: !!u.banned, p2p_only: !!u.p2p_only }))
+})
+
+// Bloqueia o login no(s) super nó(s). Para valer na rede P2P inteira, o painel também assina
+// um evento `ban` com a chave de admin para cada chave do usuário.
+app.post('/admin/users/:id/ban', { preHandler: adminOnly }, async (req, reply) => {
+  const target = userById.get(Number(req.params.id))
+  if (!target) return reply.code(404).send({ error: 'Usuário não encontrado.' })
+  if (target.role === 'admin') return reply.code(400).send({ error: 'Não dá para banir o admin.' })
+  db.prepare('UPDATE users SET banned = ? WHERE id = ?').run(req.body?.active === false ? 0 : 1, target.id)
+  return { ok: true }
+})
+
 // ---------- Estatísticas de seed (enviadas pelo app a cada ~30 s) ----------
 
 app.post('/stats', { preHandler: auth }, async (req) => {
@@ -396,10 +446,10 @@ app.post('/stats', { preHandler: auth }, async (req) => {
 app.get('/activity', async () => db.prepare(`
   SELECT * FROM (
     SELECT 'upload' AS type, t.created_at, u.username, t.infohash, t.title, NULL AS body
-      FROM torrents t JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 0
+      FROM torrents t JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 0 AND u.banned = 0
     UNION ALL
     SELECT 'comment', c.created_at, u.username, t.infohash, t.title, c.body
-      FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0
+      FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0 AND u.banned = 0
   ) ORDER BY created_at DESC LIMIT 30`).all())
 
 startScraper()

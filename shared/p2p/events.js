@@ -1,7 +1,10 @@
 // Eventos assinados da rede P2P (usado pelo servidor e pelo app).
 // Cada ação da comunidade (postar, comentar, votar…) é um evento assinado com ed25519.
 // Qualquer peer verifica a assinatura sem precisar do servidor.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto'
+import {
+  createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, generateKeyPairSync,
+  randomBytes, scryptSync, sign, verify
+} from 'node:crypto'
 
 export const TOPIC = createHash('sha256').update('theanonybay:community:v1').digest()
 
@@ -83,8 +86,48 @@ const VALIDATORS = {
     (c.action !== 'edit' || (typeof c.changes === 'object' && c.changes !== null &&
       isOptStr(c.changes.title, 200) && isOptStr(c.changes.description, 5000) &&
       (c.changes.category == null || CATEGORIES.includes(c.changes.category)) && validMeta(c.changes.meta))),
-  // Certificado: o servidor afirma "a chave X é o usuário Y" (como os cert providers do ZeroNet)
-  cert: (c) => HEX64.test(c.pubkey) && /^[a-zA-Z0-9_]{3,20}$/.test(c.username) && ['user', 'mod', 'admin'].includes(c.role)
+  // Certificado "a chave X é Y com papel Z" (como os cert providers do ZeroNet).
+  // user: emitido por um super nó · mod/admin/node/revoked: só pela chave de admin
+  cert: (c) => HEX64.test(c.pubkey) && /^[a-zA-Z0-9_-]{3,30}$/.test(c.username) &&
+    ['user', 'mod', 'admin', 'node', 'revoked'].includes(c.role) &&
+    (c.url == null || (isStr(c.url, 300) && /^https?:\/\/[^\s]+$/.test(c.url))),
+  // Banimento: só vale se assinado pela chave de admin
+  ban: (c) => HEX64.test(c.target) && typeof c.active === 'boolean' && isOptStr(c.username, 30) && isOptStr(c.reason, 500)
+}
+
+// ---------- Arquivo da chave de admin (criptografado com senha) ----------
+
+const KDF = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
+
+/** Gera o conteúdo do arquivo admin-key.json: chave privada cifrada com AES-256-GCM (senha via scrypt). */
+export function encryptIdentity (identity, passphrase) {
+  const salt = randomBytes(16)
+  const iv = randomBytes(12)
+  const key = scryptSync(passphrase, salt, 32, KDF)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const data = Buffer.concat([cipher.update(identity.privateKey, 'utf8'), cipher.final()])
+  return {
+    type: 'theanonybay-admin-key',
+    version: 1,
+    publicKey: identity.publicKey,
+    kdf: { name: 'scrypt', ...KDF, salt: salt.toString('hex') },
+    cipher: { name: 'aes-256-gcm', iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex') },
+    data: data.toString('hex')
+  }
+}
+
+export function decryptIdentity (file, passphrase) {
+  if (file?.type !== 'theanonybay-admin-key') throw new Error('Este não é um arquivo de chave de admin do TheAnonyBay.')
+  const { N, r, p, maxmem, salt } = file.kdf
+  const key = scryptSync(passphrase, Buffer.from(salt, 'hex'), 32, { N, r, p, maxmem })
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(file.cipher.iv, 'hex'))
+    decipher.setAuthTag(Buffer.from(file.cipher.tag, 'hex'))
+    const privateKey = Buffer.concat([decipher.update(Buffer.from(file.data, 'hex')), decipher.final()]).toString('utf8')
+    return { publicKey: file.publicKey, privateKey }
+  } catch {
+    throw new Error('Senha incorreta.')
+  }
 }
 
 /** Verifica formato, id e assinatura. Retorna true se o evento é válido. */

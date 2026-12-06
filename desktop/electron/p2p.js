@@ -5,13 +5,14 @@ import path from 'node:path'
 import Hyperswarm from 'hyperswarm'
 import { generateIdentity, signEvent, signText, verifyEvent, LINK_PREFIX } from '../../shared/p2p/events.js'
 import { Gossip } from '../../shared/p2p/gossip.js'
+import { Trust } from '../../shared/p2p/trust.js'
 
 const sqlDate = (unix) => new Date(unix * 1000).toISOString().slice(0, 19).replace('T', ' ')
 
 class LocalStore {
   constructor (file, trustRoot) {
     this.file = file
-    this.trustRoot = trustRoot // () => chave pública do servidor (raiz de confiança)
+    this.trust = new Trust(trustRoot) // raiz de confiança: chave de admin
     this.events = new Map()
     this.posts = new Map() // infohash -> evento post (o mais antigo vale)
     this.comments = new Map() // infohash -> [eventos]
@@ -19,7 +20,6 @@ class LocalStore {
     this.ratings = new Map()
     this.profiles = new Map() // pubkey -> evento mais recente
     this.mods = [] // eventos de moderação (só valem os de chaves confiáveis)
-    this.certs = new Map() // pubkey certificada -> evento cert mais recente do servidor
     this.load()
   }
 
@@ -62,33 +62,27 @@ class LocalStore {
       case 'rating': latest(this.ratings, `${e.pubkey}:${c.target}`); break
       case 'profile': latest(this.profiles, e.pubkey); break
       case 'mod': this.mods.push(e); break
-      case 'cert': latest(this.certs, c.pubkey); break
+      case 'cert':
+      case 'ban': this.trust.ingest(e); break
     }
   }
 
-  // ---------- Confiança ----------
+  // ---------- Confiança (mesma lógica do servidor: shared/p2p/trust.js) ----------
 
-  certOf (pubkey) {
-    const cert = this.certs.get(pubkey)
-    return cert && cert.pubkey === this.trustRoot() ? cert.content : null
-  }
-
-  isTrustedMod (pubkey) {
-    if (pubkey === this.trustRoot()) return true
-    const role = this.certOf(pubkey)?.role
-    return role === 'mod' || role === 'admin'
-  }
+  isTrustedMod (pubkey) { return this.trust.isMod(pubkey) }
 
   author (pubkey) {
-    if (pubkey === this.trustRoot()) return { username: this.certOf(pubkey)?.username || 'admin', role: 'admin' }
-    const cert = this.certOf(pubkey)
-    return cert ? { username: cert.username, role: cert.role } : { username: `anon_${pubkey.slice(0, 8)}`, role: 'user' }
+    const role = this.trust.roleOf(pubkey)
+    const cert = this.trust.certOf(pubkey)
+    if (role === 'admin') return { username: cert?.username || 'admin', role: 'admin' }
+    if (cert && role) return { username: cert.username, role: role === 'node' ? 'admin' : role }
+    return { username: `anon_${pubkey.slice(0, 8)}`, role: 'user' }
   }
 
   /** Post com as edições e a ocultação feitas por moderadores confiáveis. */
   resolvedPost (infohash) {
     const post = this.posts.get(infohash)
-    if (!post) return null
+    if (!post || this.trust.isBanned(post.pubkey)) return null
     const content = { ...post.content, meta: { ...post.content.meta } }
     let hidden = false
     const mods = this.mods.filter(m => m.content.target === infohash && this.isTrustedMod(m.pubkey)).sort((a, b) => a.created_at - b.created_at)
@@ -130,7 +124,7 @@ class LocalStore {
       uploader: this.author(post.pubkey).username,
       rating: ratings.length ? Math.round(ratings.reduce((s, r) => s + r.content.score, 0) / ratings.length * 10) / 10 : null,
       rating_count: ratings.length,
-      comment_count: (this.comments.get(infohash) || []).length,
+      comment_count: (this.comments.get(infohash) || []).filter(c => !this.trust.isBanned(c.pubkey)).length,
       vote_score: votes.reduce((s, v) => s + v.content.value, 0),
       snatches: null,
       seeders: null,
@@ -159,7 +153,7 @@ class LocalStore {
     const row = this.summary(infohash)
     if (!row) return null
     const { content } = this.resolvedPost(infohash)
-    const comments = (this.comments.get(infohash) || []).slice().sort((a, b) => a.created_at - b.created_at).map(c => ({
+    const comments = (this.comments.get(infohash) || []).filter(c => !this.trust.isBanned(c.pubkey)).sort((a, b) => a.created_at - b.created_at).map(c => ({
       id: c.id,
       body: c.content.body,
       video_time: c.content.videoTime ?? null,
@@ -184,7 +178,7 @@ class LocalStore {
 }
 
 export class P2PNode {
-  constructor ({ dir, onStatus }) {
+  constructor ({ dir, onStatus, builtinAdmin }) {
     fs.mkdirSync(dir, { recursive: true })
     this.dir = dir
     this.onStatus = onStatus
@@ -194,7 +188,8 @@ export class P2PNode {
       : (() => { const id = generateIdentity(); fs.writeFileSync(idFile, JSON.stringify(id)); return id })()
     this.configFile = path.join(dir, 'p2p-config.json')
     try { this.config = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) } catch { this.config = {} }
-    this.store = new LocalStore(path.join(dir, 'events.jsonl'), () => this.config.serverPubkey)
+    this.builtinAdmin = builtinAdmin || null
+    this.store = new LocalStore(path.join(dir, 'events.jsonl'), () => this.builtinAdmin || this.config.adminPubkey)
     this.gossip = new Gossip({ Hyperswarm, store: this.store })
     this.gossip.on('peers', () => this.emitStatus())
     this.gossip.on('events', () => this.emitStatus())
@@ -207,13 +202,17 @@ export class P2PNode {
   emitStatus () { this.onStatus?.(this.status()) }
 
   status () {
-    return { ...this.gossip.status(), pubkey: this.identity.publicKey, trusted: !!this.config.serverPubkey }
+    const admin = this.builtinAdmin || this.config.adminPubkey || null
+    return { ...this.gossip.status(), pubkey: this.identity.publicKey, adminPubkey: admin, builtinAdmin: !!this.builtinAdmin, nodes: this.store.trust.nodes() }
   }
 
-  /** A chave do servidor vem do /config e passa a ser a raiz de confiança (certificados e moderação). */
-  setServerPubkey (pubkey) {
-    if (!/^[a-f0-9]{64}$/.test(pubkey || '') || this.config.serverPubkey === pubkey) return
-    this.config.serverPubkey = pubkey
+  /**
+   * Chave de admin informada por um nó. Só é usada se o app não tiver uma embutida
+   * (anonybay.config.json): em produção a raiz de confiança vem com o app, não do servidor.
+   */
+  setAdminPubkey (pubkey) {
+    if (this.builtinAdmin || !/^[a-f0-9]{64}$/.test(pubkey || '') || this.config.adminPubkey === pubkey) return
+    this.config.adminPubkey = pubkey
     fs.writeFileSync(this.configFile, JSON.stringify(this.config))
   }
 

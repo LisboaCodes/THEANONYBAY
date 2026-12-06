@@ -13,6 +13,7 @@ import Downloads from './pages/Downloads.jsx'
 import Post from './pages/Post.jsx'
 import Profile from './pages/Profile.jsx'
 import Ranking from './pages/Ranking.jsx'
+import Admin from './pages/Admin.jsx'
 import logo from './assets/logo.png'
 
 export const CATEGORY_ICONS = {
@@ -45,6 +46,7 @@ export default function App () {
                 <Route path="/post" element={<Post />} />
                 <Route path="/ranking" element={<Ranking />} />
                 <Route path="/u/:username" element={<Profile />} />
+                {(user.role === 'admin' || user.role === 'mod') && <Route path="/admin" element={<Admin />} />}
                 <Route path="*" element={<Navigate to="/" />} />
               </Routes>
             </main>
@@ -100,6 +102,7 @@ function Sidebar () {
         <NavLink to="/downloads"><span>⇅</span> Meus torrents {active > 0 && <em className="badge">{active}</em>}</NavLink>
         <NavLink to="/ranking"><span>🏆</span> Ranking</NavLink>
         <NavLink to={`/u/${user.username}`}><span>👤</span> Meu perfil</NavLink>
+        {(user.role === 'admin' || user.role === 'mod') && <NavLink to="/admin"><span>🛡</span> Administração</NavLink>}
       </nav>
 
       <div className="nav-section">Canais</div>

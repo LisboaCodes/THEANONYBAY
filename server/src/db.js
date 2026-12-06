@@ -20,6 +20,8 @@ db.exec(`
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL DEFAULT 'user',      -- user | mod | admin
     passkey       TEXT NOT NULL UNIQUE,              -- identifica o usuário no announce do tracker
+    email         TEXT,
+    banned        INTEGER NOT NULL DEFAULT 0,        -- definido por evento "ban" assinado pelo admin
     bio           TEXT NOT NULL DEFAULT '',
     bio_updated   INTEGER NOT NULL DEFAULT 0,
     uploaded      INTEGER NOT NULL DEFAULT 0,        -- bytes enviados (seed)
@@ -122,3 +124,12 @@ db.exec(`
     PRIMARY KEY (user_id, infohash)
   );
 `)
+
+// Migrações simples para bancos criados por versões anteriores
+const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
+for (const [table, column, ddl] of [
+  ['users', 'email', 'ALTER TABLE users ADD COLUMN email TEXT'],
+  ['users', 'banned', 'ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0']
+]) {
+  if (!columns(table).includes(column)) db.exec(ddl)
+}

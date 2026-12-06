@@ -3,3 +3,6 @@ desktop/dist/
 server/data/
 *.log
 .env
+# chave de admin: fica no pendrive, nunca no repositório
+admin-key.json
+*.admin-key.json
