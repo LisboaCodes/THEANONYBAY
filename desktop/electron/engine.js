@@ -309,7 +309,9 @@ export class TorrentEngine {
     const item = this.items.get(infoHash)
     if (!item || item.meta.paused) return
     const { torrent, meta } = item
-    meta.last = { name: torrent.name || null, length: torrent.length || 0, progress: torrent.progress || 0 }
+    // Logo depois de retomar, o progresso ainda pode estar zerado (conferindo o disco): guarda o último conhecido
+    const progress = meta.completedAt && meta.mode !== 'stream' ? 1 : Math.max(torrent.progress || 0, meta.last?.progress || 0)
+    meta.last = { name: torrent.name || meta.last?.name || null, length: torrent.length || meta.last?.length || 0, progress }
     meta.paused = true
     await this.report()
     item.torrent = null
@@ -349,8 +351,10 @@ export class TorrentEngine {
     return name ? path.join(item.meta.path || this.downloadPath, name) : this.downloadPath
   }
 
-  removalCheck ({ meta }) {
+  removalCheck ({ torrent, meta }) {
     if (!meta.completedAt) return { ok: true } // cancelar download incompleto: sempre pode
+    // Os arquivos sumiram do disco: não há mais nada para compartilhar
+    if (torrent?.ready && (torrent.progress || 0) < 0.01) return { ok: true }
     const ratio = meta.totalDown > 0 ? meta.totalUp / meta.totalDown : Infinity
     if (ratio >= SEED_RULES.minRatio || meta.seedSeconds >= SEED_RULES.minSeedSeconds) return { ok: true }
     const minutesLeft = Math.ceil((SEED_RULES.minSeedSeconds - meta.seedSeconds) / 60)
@@ -380,7 +384,7 @@ export class TorrentEngine {
 
   list () {
     return [...this.items.values()].filter(({ meta }) => !meta.prefetch).map(({ torrent: t, meta }) => {
-      const check = this.removalCheck({ meta })
+      const check = this.removalCheck({ torrent: t, meta })
       const done = !!meta.completedAt
       return {
         infoHash: meta.infoHash,
