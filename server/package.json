@@ -5,10 +5,10 @@
   "type": "module",
   "description": "API da comunidade: contas, catálogo de torrents, comentários, notas e estatísticas de seed",
   "scripts": {
-    "dev": "node --watch src/index.js",
-    "start": "node src/index.js",
-    "seed": "node src/seed.js",
-    "admin": "node src/admin-cli.js"
+    "dev": "node --env-file-if-exists=.env --watch src/index.js",
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "seed": "node --env-file-if-exists=.env src/seed.js",
+    "admin": "node --env-file-if-exists=.env src/admin-cli.js"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",
