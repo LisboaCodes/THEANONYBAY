@@ -6,3 +6,6 @@ server/data/
 # chave de admin: fica no pendrive, nunca no repositório
 admin-key.json
 *.admin-key.json
+# segredos e dados dos super nós
+deploy/.env
+deploy/data/

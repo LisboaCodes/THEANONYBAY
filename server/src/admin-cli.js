@@ -110,6 +110,32 @@ const commands = {
     console.log(`Nó ${pubkey.slice(0, 12)}… revogado: ${await deliver(event, url)}`)
   },
 
+  // Reconstrói este nó a partir de um espelho (quando todos os super nós caíram) ou de um arquivo
+  //   npm run admin -- restore --from s3|firebase|arquivo [--file backup.json.gz]
+  async restore () {
+    const { mirrors, restoreSnapshot } = await import('./backup.js')
+    const from = opt('from', 'arquivo')
+    let gz
+    if (from === 'arquivo') {
+      const file = opt('file')
+      if (!file) throw new Error('Informe --file caminho/backup.json.gz')
+      gz = fs.readFileSync(file)
+    } else {
+      if (!mirrors[from]?.enabled()) throw new Error(`Espelho "${from}" não configurado (veja as variáveis em .env.example).`)
+      gz = await mirrors[from].download()
+    }
+    const passphrase = process.env.BACKUP_KEY || await ask('BACKUP_KEY (senha dos backups): ', { hidden: true })
+    const result = restoreSnapshot(gz, { passphrase })
+    console.log(`Backup de ${new Date(result.createdAt * 1000).toLocaleString('pt-BR')} restaurado: ${result.events} eventos novos, ${result.users} contas.`)
+  },
+
+  async backup () {
+    const { backupNow } = await import('./backup.js')
+    const results = await backupNow()
+    if (!results.length) console.log('Nenhum espelho configurado (S3_* ou FIREBASE_*).')
+    for (const r of results) console.log(`${r.mirror}: ${r.ok ? `ok (${(r.bytes / 1024).toFixed(0)} KB)` : r.error}`)
+  },
+
   async show () {
     console.log('Chave de admin configurada:', configuredAdminPubkey() || '(nenhuma — modo desenvolvimento)')
     console.log('Chave deste nó:', localNodePubkey() || '(ainda não gerada)')
@@ -118,7 +144,7 @@ const commands = {
 
 const run = commands[command]
 if (!run) {
-  console.log('Comandos: keygen | certify-node | revoke-node | show')
+  console.log('Comandos: keygen | certify-node | revoke-node | backup | restore | show')
   process.exit(1)
 }
 run().then(() => process.exit(0)).catch(err => { console.error('Erro:', err.message); process.exit(1) })

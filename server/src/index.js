@@ -13,6 +13,7 @@ import {
 import { adminPubkey, devMode, gossip, issueCert, linkKey, publishAsServer, serverIdentity, startP2P, store, trust } from './p2p.js'
 import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
 import { addStats, exportChanges, readSyncFile, requireNode, startNodeSync, syncOnce } from './nodesync.js'
+import { backupNow, mirrors, startBackups } from './backup.js'
 
 const PORT = Number(process.env.PORT || 4000)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -476,10 +477,14 @@ app.get('/node/file/:kind/:name', { preHandler: requireNode }, async (req, reply
   return reply.header('content-type', 'application/octet-stream').send(file)
 })
 
-// Status da replicação, para o painel do admin
+// Status da replicação e dos espelhos, para o painel do admin
 app.post('/admin/sync', { preHandler: adminOnly }, async () => syncOnce())
+app.post('/admin/backup', { preHandler: adminOnly }, async () => backupNow())
+app.get('/admin/mirrors', { preHandler: adminOnly }, async () =>
+  Object.entries(mirrors).map(([name, m]) => ({ name, enabled: m.enabled() })).concat([{ name: 'privado-cifrado', enabled: !!process.env.BACKUP_KEY }]))
 
 startScraper()
 await startP2P()
 startNodeSync()
+startBackups()
 await app.listen({ port: PORT, host: HOST })
