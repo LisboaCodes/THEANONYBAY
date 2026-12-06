@@ -1,5 +1,5 @@
-// AnonyBot: agente uploader. Lê as fontes cadastradas pelo admin (feeds RSS, buscas do Internet Archive
-// ou links diretos), usa uma IA para classificar e escrever a descrição em português, completa com o TMDB
+// AnonyBot: agente uploader. Lê as fontes cadastradas pelo admin (páginas de um site, feeds RSS,
+// buscas do Internet Archive ou links diretos), usa uma IA para classificar e escrever a descrição em português, completa com o TMDB
 // e posta na comunidade assinando com a própria chave, como qualquer membro.
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,7 +13,7 @@ import { readConfig, writeConfig } from './config.js'
 import { generateIdentity, signEvent } from '../../shared/p2p/events.js'
 
 export const BOT_NAME = 'AnonyBot'
-export const SOURCE_TYPES = ['rss', 'archive', 'link']
+export const SOURCE_TYPES = ['site', 'rss', 'archive', 'link']
 
 const LLM_URL = (process.env.AGENT_API_URL || 'https://api.klyro.tem.wtf/v1').replace(/\/$/, '')
 const LLM_KEY = process.env.AGENT_API_KEY || ''
@@ -167,7 +167,94 @@ async function readLink (source) {
   return [{ key: url, title: '', description: '', magnet: null, torrentUrl: url, link: null }]
 }
 
-const READERS = { rss: readRss, archive: readArchive, link: readLink }
+// Site: lê só as páginas listadas pelo admin e, com o filtro preenchido, entra (um nível só) nos links
+// do mesmo site que contêm o trecho. Nunca sai do domínio nem segue links das páginas de detalhe.
+const MAX_START_PAGES = 10
+const MAX_DETAIL_PAGES = 30
+const MAX_LINKS_PER_PAGE = 5
+const PAGE_DELAY_MS = 1000
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+const anchors = (html, base) => [...html.matchAll(/<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
+  .map(m => {
+    const raw = decode(m[1]).trim()
+    try { return { href: raw.startsWith('magnet:') ? raw : new URL(raw, base).href.replace(/#.*$/, ''), text: stripHtml(m[2]).slice(0, 200) } } catch { return null }
+  })
+  .filter(Boolean)
+
+const metaContent = (html, name) => {
+  const tag = new RegExp(`<meta\\b[^>]*(?:property|name)\\s*=\\s*["']${name}["'][^>]*>`, 'i').exec(html)?.[0]
+  return tag ? stripHtml(attr(tag, 'content')) : ''
+}
+const pageTitle = (html) => metaContent(html, 'og:title') || stripHtml(tagText(html, 'h1')) || stripHtml(tagText(html, 'title'))
+const pageDescription = (html) => metaContent(html, 'og:description') || metaContent(html, 'description')
+
+/** Links de magnet e .torrent de uma página, um item por link. */
+function torrentItems (html, pageUrl, { title, description, keyPrefix }) {
+  const seen = new Set()
+  return anchors(html, pageUrl)
+    .filter(a => a.href.startsWith('magnet:') || /\.torrent$/i.test(new URL(a.href).pathname))
+    .filter(a => !seen.has(a.href) && seen.add(a.href))
+    .slice(0, keyPrefix ? MAX_LINKS_PER_PAGE : MAX_ITEMS_PER_SOURCE)
+    .map(a => {
+      const magnet = a.href.startsWith('magnet:') ? a.href : null
+      const dn = magnet ? new URLSearchParams(magnet.slice(magnet.indexOf('?') + 1)).get('dn') : null
+      const id = magnet ? (infohashFromMagnet(magnet) || magnet) : a.href
+      return {
+        key: keyPrefix ? `${keyPrefix}#${id}` : id,
+        title: [title, a.text && a.text !== title && !/^(download|baixar|magnet|torrent)$/i.test(a.text) ? a.text : null].filter(Boolean).join(' — ') || dn || '',
+        description: description || '',
+        magnet,
+        torrentUrl: magnet ? null : a.href,
+        link: pageUrl
+      }
+    })
+}
+
+async function fetchPage (url) {
+  const res = await fetchWithTimeout(url)
+  if (!/html|xml|text/i.test(res.headers.get('content-type') || '')) throw new Error('A página não é HTML.')
+  return (await res.text()).slice(0, 3 * 1024 * 1024)
+}
+
+const pageHandled = db.prepare(`
+  SELECT 1 FROM agent_log
+  WHERE source_id = ? AND substr(item_key, 1, length(?)) = ? AND status IN ('posted', 'skipped') LIMIT 1`)
+
+async function readSite (source) {
+  const starts = source.url.split(/\s+/).filter(u => /^https?:\/\//.test(u)).slice(0, MAX_START_PAGES)
+  if (!starts.length) throw new Error('Informe ao menos uma URL de página do site.')
+  const follow = (source.follow || '').trim()
+  const items = []
+  const visited = new Set(starts)
+  let detailPages = 0
+  for (const [i, start] of starts.entries()) {
+    if (i) await sleep(PAGE_DELAY_MS)
+    const host = new URL(start).host
+    const html = await fetchPage(start)
+    // Links de torrent na própria página listada
+    items.push(...torrentItems(html, start, { title: '', description: '' }))
+    if (!follow) continue
+    for (const a of anchors(html, start)) {
+      if (detailPages >= MAX_DETAIL_PAGES) break
+      if (a.href.startsWith('magnet:') || visited.has(a.href) || !a.href.includes(follow)) continue
+      if (new URL(a.href).host !== host) continue
+      visited.add(a.href)
+      // Página já resolvida em rodadas anteriores: nem baixa de novo
+      if (pageHandled.get(source.id, `${a.href}#`, `${a.href}#`)) continue
+      detailPages++
+      await sleep(PAGE_DELAY_MS)
+      try {
+        const page = await fetchPage(a.href)
+        items.push(...torrentItems(page, a.href, { title: pageTitle(page) || a.text, description: pageDescription(page), keyPrefix: a.href }))
+      } catch {}
+    }
+  }
+  const unique = new Map(items.map(it => [it.key, it]))
+  return [...unique.values()]
+}
+
+const READERS = { rss: readRss, archive: readArchive, link: readLink, site: readSite }
 
 // ---------- Classificação pela IA ----------
 

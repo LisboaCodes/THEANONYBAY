@@ -309,13 +309,14 @@ function Nodes ({ run, keyUnlocked, setMessage }) {
 }
 
 const SOURCE_TYPES = {
+  site: { label: 'Site (páginas)', placeholder: 'https://site.com/filmes\nhttps://site.com/filmes?page=2', hint: 'As páginas que o agente lê, uma por linha (máx. 10). Ele pega os magnets e .torrent delas e nunca sai do site.' },
   rss: { label: 'Feed RSS', placeholder: 'https://site.com/feed.xml', hint: 'Feed RSS/Atom com links .torrent ou magnet em cada item.' },
   archive: { label: 'Internet Archive', placeholder: 'collection:feature_films AND language:portuguese', hint: 'Uma busca, ou a URL de uma busca ou coleção do archive.org.' },
   link: { label: 'Link direto', placeholder: 'magnet:?xt=urn:btih:… ou https://…/arquivo.torrent', hint: 'Um magnet ou .torrent específico, postado uma vez.' }
 }
 const STATUS_LABELS = { posted: 'postado', skipped: 'ignorado', error: 'erro', preview: 'teste' }
 const STATUS_CLASS = { posted: 'seeding', skipped: 'waiting', error: 'paused', preview: 'downloading' }
-const EMPTY_SOURCE = { name: '', type: 'rss', url: '', category: 'auto', require_ptbr: true }
+const EMPTY_SOURCE = { name: '', type: 'site', url: '', follow: '', category: 'auto', require_ptbr: true }
 const ago = (unixSeconds) => timeAgo(new Date(unixSeconds * 1000).toISOString().slice(0, 19).replace('T', ' '))
 
 /** AnonyBot: fontes que o admin cadastra, configuração e histórico do que o agente postou ou ignorou. */
@@ -403,7 +404,9 @@ function Agent ({ run, setMessage }) {
               {' '}<span className="chip">{s.category === 'auto' ? 'canal automático' : CATEGORY_LABELS[s.category] || s.category}</span>
               {!!s.require_ptbr && <span className="chip chip-p2p">PT-BR obrigatório</span>}
               {!s.enabled && <span className="chip chip-ban">pausada</span>}
-              <div className="small"><code>{s.url.length > 90 ? `${s.url.slice(0, 90)}…` : s.url}</code></div>
+              {s.url.split(/\s+/).filter(Boolean).slice(0, 3).map(u => <div key={u} className="small"><code>{u.length > 90 ? `${u.slice(0, 90)}…` : u}</code></div>)}
+              {s.url.split(/\s+/).filter(Boolean).length > 3 && <div className="tiny muted">+ {s.url.split(/\s+/).filter(Boolean).length - 3} páginas</div>}
+              {s.follow && <div className="tiny muted">entra nos links com <code>{s.follow}</code></div>}
               {s.last_result && <div className="tiny muted">{s.last_result}{s.last_run_at && ` · ${ago(s.last_run_at)}`}</div>}
             </div>
             <button className="pill" disabled={data.running} onClick={() => start(s.id)}>Rodar</button>
@@ -424,8 +427,19 @@ function Agent ({ run, setMessage }) {
             </select>
           </label>
         </div>
-        <label>{form.type === 'archive' ? 'Busca ou URL' : 'URL'}<input value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))} placeholder={type.placeholder} /></label>
+        {form.type === 'site'
+          ? <label>Páginas do site<textarea rows={3} value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))} placeholder={type.placeholder} /></label>
+          : <label>{form.type === 'archive' ? 'Busca ou URL' : 'URL'}<input value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))} placeholder={type.placeholder} /></label>}
         <div className="small muted">{type.hint}</div>
+        {form.type === 'site' && (
+          <>
+            <label>Entrar nos links que contêm (opcional)<input value={form.follow} onChange={e => setForm(f => ({ ...f, follow: e.target.value }))} placeholder="/torrent/   ou   /filme/" /></label>
+            <div className="small muted">
+              Use quando os magnets ficam na página de cada item e não na listagem. O agente entra só nos links do mesmo site que
+              contêm esse trecho, um nível, no máximo 30 páginas por rodada, e não volta em páginas que já resolveu.
+            </div>
+          </>
+        )}
         <div className="form-grid">
           <label>Canal
             <select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}>

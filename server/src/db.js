@@ -208,3 +208,6 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS agent_log_key ON agent_log(source_id, item_key);
   CREATE INDEX IF NOT EXISTS agent_log_at ON agent_log(at);
 `)
+
+// Fonte do tipo "site": trecho que os links de detalhe precisam conter para o agente entrar neles
+if (!columns('agent_sources').includes('follow')) db.exec('ALTER TABLE agent_sources ADD COLUMN follow TEXT')

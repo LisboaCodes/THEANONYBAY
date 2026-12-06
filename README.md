@@ -65,8 +65,12 @@ Antes de distribuir, coloque em `desktop/anonybay.config.json` a `adminPubkey` e
 
 ## Agente uploader (AnonyBot)
 
-Em **🛡 Administração → 🤖 Agente** você cadastra as fontes: feeds RSS de torrents, buscas ou coleções do
-Internet Archive, ou um magnet ou `.torrent` direto. A cada rodada o agente faz o seguinte:
+Em **🛡 Administração → 🤖 Agente** você cadastra as fontes:
+
+- **Site:** as páginas que o agente lê, uma por linha (até 10). Com o filtro preenchido (ex.: `/torrent/`), ele
+  entra nos links do mesmo site que contêm esse trecho. Vai um nível só, até 30 páginas por rodada, e não volta
+  em páginas que já resolveu. Nunca sai do site.
+- **Feed RSS**, busca ou coleção do **Internet Archive**, ou um magnet ou `.torrent` direto. A cada rodada o agente faz o seguinte:
 
 1. Lê os itens novos e descarta os que já estão no catálogo, sem gastar IA.
 2. Usa a IA (`AGENT_API_KEY` no `server/.env`) para escolher o canal, conferir se tem áudio ou legenda

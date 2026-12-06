@@ -511,12 +511,16 @@ const sourceFields = (body = {}, current = {}) => {
     url: String(body.url ?? current.url ?? '').trim().slice(0, 2000),
     category: body.category ?? current.category ?? 'auto',
     require_ptbr: (body.require_ptbr ?? current.require_ptbr ?? 1) ? 1 : 0,
-    enabled: (body.enabled ?? current.enabled ?? 1) ? 1 : 0
+    enabled: (body.enabled ?? current.enabled ?? 1) ? 1 : 0,
+    follow: String(body.follow ?? current.follow ?? '').trim().slice(0, 200) || null
   }
   if (!next.name) throw Object.assign(new Error('Dê um nome à fonte.'), { statusCode: 400 })
   if (!SOURCE_TYPES.includes(next.type)) throw Object.assign(new Error('Tipo de fonte inválido.'), { statusCode: 400 })
   if (next.category !== 'auto' && !CATEGORIES.includes(next.category)) throw Object.assign(new Error('Canal inválido.'), { statusCode: 400 })
-  if (next.type !== 'archive' && !/^(https?:\/\/|magnet:\?)/.test(next.url)) throw Object.assign(new Error('URL inválida.'), { statusCode: 400 })
+  if (next.type === 'site' && !next.url.split(/\s+/).filter(Boolean).every(u => /^https?:\/\//.test(u))) {
+    throw Object.assign(new Error('Cada linha precisa ser uma URL de página (https://…).'), { statusCode: 400 })
+  }
+  if (!['archive', 'site'].includes(next.type) && !/^(https?:\/\/|magnet:\?)/.test(next.url)) throw Object.assign(new Error('URL inválida.'), { statusCode: 400 })
   if (!next.url) throw Object.assign(new Error('Informe a URL ou a busca.'), { statusCode: 400 })
   return next
 }
@@ -534,8 +538,8 @@ app.put('/admin/agent/settings', { preHandler: adminOnly }, async (req) => saveA
 
 app.post('/admin/agent/sources', { preHandler: adminOnly }, async (req) => {
   const s = sourceFields(req.body)
-  const { lastInsertRowid } = db.prepare('INSERT INTO agent_sources (name, type, url, category, require_ptbr, enabled) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled)
+  const { lastInsertRowid } = db.prepare('INSERT INTO agent_sources (name, type, url, category, require_ptbr, enabled, follow) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled, s.follow)
   return { id: Number(lastInsertRowid) }
 })
 
@@ -543,8 +547,8 @@ app.patch('/admin/agent/sources/:id', { preHandler: adminOnly }, async (req, rep
   const current = db.prepare('SELECT * FROM agent_sources WHERE id = ?').get(req.params.id)
   if (!current) return reply.code(404).send({ error: 'Fonte não encontrada.' })
   const s = sourceFields(req.body, current)
-  db.prepare('UPDATE agent_sources SET name = ?, type = ?, url = ?, category = ?, require_ptbr = ?, enabled = ? WHERE id = ?')
-    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled, current.id)
+  db.prepare('UPDATE agent_sources SET name = ?, type = ?, url = ?, category = ?, require_ptbr = ?, enabled = ?, follow = ? WHERE id = ?')
+    .run(s.name, s.type, s.url, s.category, s.require_ptbr, s.enabled, s.follow, current.id)
   return { ok: true }
 })
 
