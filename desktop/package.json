@@ -8,7 +8,9 @@
   "scripts": {
     "dev": "concurrently -k -n vite,app -c magenta,cyan \"vite\" \"wait-on tcp:127.0.0.1:5173 && electron .\"",
     "build": "vite build",
-    "start": "electron ."
+    "start": "electron .",
+    "pack": "vite build && electron-builder --dir",
+    "dist": "vite build && electron-builder --win"
   },
   "dependencies": {
     "hyperswarm": "^4.17.2",
@@ -22,7 +24,42 @@
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
     "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "vite": "^8.4.1",
     "wait-on": "^9.5.1"
+  },
+  "build": {
+    "appId": "com.theanonybay.desktop",
+    "productName": "TheAnonyBay",
+    "directories": {
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "electron/**",
+      "dist/**",
+      "anonybay.config.json",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../shared",
+        "to": "shared"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "shortcutName": "TheAnonyBay"
+    },
+    "asar": false,
+    "npmRebuild": false
   }
 }

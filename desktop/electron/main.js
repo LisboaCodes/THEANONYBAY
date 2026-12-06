@@ -26,7 +26,10 @@ const launchedHidden = process.argv.includes('--hidden')
 let quitting = false
 let trayHintShown = false
 
-if (!app.requestSingleInstanceLock()) app.quit()
+// Já existe uma instância (ex.: rodando na bandeja): ela traz a janela para frente e esta sai na hora,
+// sem iniciar motor/rede (sair no meio da inicialização derrubava o processo).
+const isPrimaryInstance = app.requestSingleInstanceLock()
+if (!isPrimaryInstance) app.exit(0)
 app.on('second-instance', () => showWindow())
 
 function showWindow () {
@@ -163,6 +166,7 @@ function applyLoginItem ({ startWithSystem, startMinimized }) {
 }
 
 app.whenReady().then(() => {
+  if (!isPrimaryInstance) return
   settings = new Settings(path.join(app.getPath('userData'), 'settings.json'))
   engine = new TorrentEngine({
     downloadPath: settings.get().downloadPath || path.join(app.getPath('downloads'), 'TheAnonyBay'),

@@ -1,62 +1,72 @@
 # TheAnonyBay
 
-Cliente torrent com cara de comunidade: um tracker com catálogo, perfis, comentários e notas,
-e um app desktop que baixa, **toca o vídeo enquanto baixa** e faz seed em segundo plano.
+Cliente torrent com cara de comunidade, sobre uma **rede híbrida descentralizada**: o catálogo vive
+em todos os apps (P2P), os dados privados vivem em vários super nós que se replicam, e só o dono da
+rede, com a chave de admin no pendrive, administra.
 
 ```
-desktop/   App Electron + React + WebTorrent (download, streaming, seed, criação de torrents)
-server/    API Fastify + SQLite + tracker BitTorrent (announce/scrape com passkey) + TMDB
+desktop/   App Electron + React + WebTorrent: baixa, assiste enquanto baixa, faz seed, nó P2P
+server/    Super nó: API, tracker com passkey, índice do catálogo, replicação, backups
+shared/    Protocolo P2P comum: eventos assinados, cadeia de confiança, anti-spam, gossip
+deploy/    Docker + Caddy (HTTPS) e guia para Oracle, DigitalOcean, AWS e Magalu
 ```
+
+## Como a rede funciona
+
+| Camada | O que guarda | Onde |
+|---|---|---|
+| **Pública** | posts, comentários, votos, notas, perfis, moderação, bans | **em todo app** (cada um repassa aos outros, via Hyperswarm). Basta 1 PC ligado. |
+| **Privada** | contas, e-mails, senhas, passkeys, ratio, denúncias, .torrent, capas | **só nos super nós**, replicada entre eles a cada minuto |
+| **Backup** | snapshot completo (parte privada cifrada) | espelhos S3 (AWS/DO/Magalu/Oracle) e Firebase |
+
+- **Raiz de confiança = chave de admin** (arquivo cifrado com senha, no pendrive). Ela certifica super
+  nós e moderadores e assina bans; tudo é verificado por qualquer app ou nó, sem servidor central.
+- **Failover:** o app troca de super nó sozinho quando um cai; o login (JWT por nome de usuário) vale em todos.
+- **Se todos os nós caírem**, o app continua navegando, assistindo e postando pela rede P2P; um nó novo
+  se reconstrói a partir de um espelho (`npm run admin -- restore --from s3`).
 
 ## Rodando em desenvolvimento
 
-Requer Node 24+ (o servidor usa o `node:sqlite` embutido).
+Requer Node 24+.
 
 ```bash
-# 1) Servidor da comunidade
-cd server
-npm install
-npm run seed          # cria o admin (a senha aparece no terminal) e 4 filmes abertos da Blender
-npm run dev           # http://127.0.0.1:4000
-
-# 2) App desktop (outro terminal)
-cd desktop
-npm install
-node node_modules/electron/install.js   # só se o npm bloquear o download do Electron
-npm run dev
+cd server && npm install && npm run seed && npm run dev     # http://127.0.0.1:4000
+cd desktop && npm install && npm run dev                     # outro terminal
 ```
 
-### Variáveis do servidor
+Sem chave de admin o servidor roda em **modo desenvolvimento** (a chave do próprio nó faz o papel de admin).
 
-| Variável | Para quê | Padrão |
-|---|---|---|
-| `TMDB_API_KEY` | Capas, sinopse, gêneros e nota de filmes/séries. Aceita a API Key (v3) ou o Read Access Token (v4) | sem TMDB |
-| `PUBLIC_URL` | URL pública usada no announce do tracker (precisa ser acessível pelos peers) | `http://127.0.0.1:4000` |
-| `HOST` / `PORT` | Onde o servidor escuta (`0.0.0.0` para aceitar conexões externas) | `127.0.0.1` / `4000` |
-| `JWT_SECRET` | Assinatura dos logins. **Troque em produção** | valor de dev |
-| `TRUST_PROXY` | Use `1` atrás de proxy reverso (pega o IP real do peer) | desligado |
-| `ADMIN_PASSWORD` | Senha do admin criado pelo `npm run seed` | aleatória |
+## Virando dono da rede
 
-O app usa `VITE_API_URL` (renderer) e `API_URL` (processo principal) para achar o servidor.
+```bash
+cd server
+npm run admin -- keygen                                    # gera admin-key.json → pendrive
+npm run admin -- certify-node --key E:/admin-key.json      # autoriza este PC como super nó
+```
 
-## Como funciona
+No app: **🛡 Administração** → desbloqueie a chave → denúncias, usuários (com e-mail), bans, moderadores e super nós.
+Para outros servidores, veja **[deploy/DEPLOY.md](deploy/DEPLOY.md)**.
 
-- **Tracker com passkey**: cada usuário tem uma passkey. O `.torrent` e o magnet baixados pelo app
-  vêm com `PUBLIC_URL/announce/<passkey>` na frente dos trackers públicos originais (o infohash não muda).
-  O tracker só rastreia torrents postados e não removidos pela moderação.
-- **Seeders/leechers**: maior valor entre o nosso tracker e o scrape dos trackers públicos (a cada 15 min).
-  "Membros em seed" conta quem está com o app aberto agora.
-- **Postar**: enviar `.torrent`, criar o torrent a partir de um arquivo ou pasta do PC (o app já começa
-  a semear dali, sem copiar) ou colar magnet. Filmes e séries puxam os dados do TMDB pelo nome do release.
-- **Assistir**: streaming via servidor HTTP local do WebTorrent, com legendas `.srt` do torrent.
-  Formatos que o Chromium não toca (MKV/HEVC etc.) abrem no VLC.
-- **Regras de seed**: o app reporta upload, download e tempo de seed a cada 30 s.
-  Só dá para remover um torrent depois de ratio 1.0 ou 30 min de seed. Depois de 5 GB baixados,
-  é preciso ratio 0.3 para assistir no app. Fechar a janela mantém o app na bandeja, fazendo seed.
+## Instalador do Windows
+
+```bash
+cd desktop
+npm run dist        # gera desktop/release/TheAnonyBay Setup x.y.z.exe
+```
+
+Antes de distribuir, coloque em `desktop/anonybay.config.json` a `adminPubkey` e as URLs dos seus super nós.
+
+## Comunidade e segurança
+
+- Ratio: seed obrigatório até ratio 1.0 ou 30 min; ratio ≥ 0.3 para assistir depois de 5 GB baixados.
+- Conteúdo +18 fora do feed por padrão, com confirmação de idade, capas borradas e consentimento obrigatório ao postar.
+- Denúncias "sem consentimento" e "menor de idade" ocultam o conteúdo na hora após 2 denúncias de pessoas diferentes.
+- Anti-spam: limite de eventos por chave (30/min, 400/h) em todos os nós e apps.
 
 ## Limitações conhecidas
 
-- As estatísticas de ratio são informadas pelo próprio cliente (como em qualquer tracker privado) e só
-  têm um limite de sanidade por relatório.
-- O tracker guarda os peers em memória: reiniciar o servidor zera seeders/leechers até o próximo announce.
-- Tracker só HTTP (sem UDP/WebSocket por enquanto).
+- O ratio é informado pelo cliente (como em qualquer tracker privado), com limite de sanidade por relatório.
+- Os espelhos S3/Firebase e o failover entre nós em servidores reais ainda não foram testados contra provedores de verdade
+  (a replicação entre dois nós e o backup/restauração foram testados localmente).
+- O instalador não é assinado digitalmente (o Windows mostra aviso do SmartScreen) e usa o ícone padrão do Electron.
+- O logo atual usa o navio do The Pirate Bay: troque por um próprio antes de divulgar.

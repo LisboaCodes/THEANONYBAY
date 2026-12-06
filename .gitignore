@@ -9,3 +9,5 @@ admin-key.json
 # segredos e dados dos super nós
 deploy/.env
 deploy/data/
+desktop/release/
+desktop/out*/
