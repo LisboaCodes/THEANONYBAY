@@ -1,0 +1,407 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import Fastify from 'fastify'
+import cors from '@fastify/cors'
+import jwt from '@fastify/jwt'
+import { db, coversDir } from './db.js'
+import { hashPassword, verifyPassword, newPasskey, publicProfile, CATEGORIES } from './util.js'
+import { prepareTorrent, saveCover } from './catalog.js'
+import { tmdbEnabled, searchTmdb, tmdbDetails, guessFromName } from './tmdb.js'
+import {
+  tracker, failure, swarmOf, announceUrl, personalizedMagnet, personalizedTorrentFile, startScraper
+} from './tracker.js'
+import { gossip, issueCert, linkKey, publishAsServer, serverIdentity, startP2P, store } from './p2p.js'
+import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
+
+const PORT = Number(process.env.PORT || 4000)
+const HOST = process.env.HOST || '127.0.0.1'
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-troque-em-producao'
+// Um membro conta como "online fazendo seed" se o app reportou nos últimos 2 minutos
+const ONLINE_WINDOW_S = 120
+// Limite de sanidade por relatório (~30 s): evita que um cliente adulterado infle o ratio absurdamente
+const MAX_DELTA_BYTES = 4 * 1024 ** 3
+
+const app = Fastify({ logger: true, bodyLimit: 16 * 1024 * 1024 })
+await app.register(cors, { origin: true })
+await app.register(jwt, { secret: JWT_SECRET })
+
+app.setErrorHandler((err, req, reply) => {
+  const status = err.statusCode || 500
+  if (status >= 500) req.log.error(err)
+  reply.code(status).send({ error: status >= 500 && !err.statusCode ? 'Erro interno no servidor.' : err.message, infohash: err.infohash })
+})
+
+const auth = async (req, reply) => {
+  try { await req.jwtVerify() } catch { return reply.code(401).send({ error: 'Faça login para continuar.' }) }
+}
+const optionalAuth = async (req) => { try { await req.jwtVerify() } catch {} }
+
+const now = () => Math.floor(Date.now() / 1000)
+const userById = db.prepare('SELECT * FROM users WHERE id = ?')
+const uploadsCount = db.prepare('SELECT COUNT(*) AS n FROM torrents WHERE uploader_id = ? AND hidden = 0')
+const profileOf = (u) => publicProfile(u, uploadsCount.get(u.id).n)
+const isMod = (user) => user?.role === 'mod' || user?.role === 'admin'
+
+app.get('/config', async () => ({
+  tmdb: tmdbEnabled(),
+  categories: CATEGORIES,
+  serverPubkey: serverIdentity.publicKey, // raiz de confiança: certificados e moderação assinados por ela
+  p2p: gossip.status()
+}))
+
+// ---------- Autenticação ----------
+
+app.post('/auth/register', async (req, reply) => {
+  const { username, password } = req.body || {}
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username || '')) {
+    return reply.code(400).send({ error: 'Nome de usuário: 3 a 20 caracteres (letras, números ou _).' })
+  }
+  if (typeof password !== 'string' || password.length < 8) {
+    return reply.code(400).send({ error: 'A senha precisa ter pelo menos 8 caracteres.' })
+  }
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
+    return reply.code(409).send({ error: 'Esse nome de usuário já existe.' })
+  }
+  const { lastInsertRowid } = db.prepare('INSERT INTO users (username, password_hash, passkey) VALUES (?, ?, ?)')
+    .run(username, await hashPassword(password), newPasskey())
+  const user = userById.get(lastInsertRowid)
+  return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
+})
+
+app.post('/auth/login', async (req, reply) => {
+  const { username, password } = req.body || {}
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username || '')
+  if (!user || !(await verifyPassword(password || '', user.password_hash))) {
+    return reply.code(401).send({ error: 'Usuário ou senha incorretos.' })
+  }
+  return { token: app.jwt.sign({ id: user.id }), user: profileOf(user) }
+})
+
+app.get('/me', { preHandler: auth }, async (req, reply) => {
+  const user = userById.get(req.user.id)
+  if (!user) return reply.code(401).send({ error: 'Conta não encontrada.' })
+  // A passkey só aparece para o próprio usuário: é ela que identifica o seed dele no tracker
+  return { ...profileOf(user), announceUrl: announceUrl(user.passkey) }
+})
+
+app.patch('/me', { preHandler: auth }, async (req) => {
+  const bio = String(req.body?.bio ?? '').slice(0, 500)
+  db.prepare('UPDATE users SET bio = ?, bio_updated = ? WHERE id = ?').run(bio, now(), req.user.id)
+  return profileOf(userById.get(req.user.id))
+})
+
+// Vincula a chave P2P do app à conta. O app prova que tem a chave privada assinando um texto.
+app.post('/me/key', { preHandler: auth }, async (req, reply) => {
+  const { pubkey, sig } = req.body || {}
+  const text = `${LINK_PREFIX}${req.user.id}:${pubkey}`
+  if (!verifyText(pubkey, text, sig)) return reply.code(400).send({ error: 'Assinatura da chave inválida.' })
+  const owner = db.prepare('SELECT user_id FROM user_keys WHERE pubkey = ?').get(pubkey)
+  // Uma chave anon_ (que postou só pela rede) pode ser reivindicada; chave de outra conta real, não
+  if (owner && owner.user_id !== req.user.id && userById.get(owner.user_id)?.password_hash !== '!') {
+    return reply.code(409).send({ error: 'Essa chave já pertence a outra conta.' })
+  }
+  if (owner?.user_id !== req.user.id) {
+    linkKey(req.user.id, pubkey)
+    if (owner) {
+      // Traz para a conta real o que a chave postou como anon_
+      for (const table of ['torrents', 'comments']) {
+        db.prepare(`UPDATE ${table} SET ${table === 'torrents' ? 'uploader_id' : 'user_id'} = ? WHERE ${table === 'torrents' ? 'uploader_id' : 'user_id'} = ?`)
+          .run(req.user.id, owner.user_id)
+      }
+    }
+  }
+  return { cert: issueCert(userById.get(req.user.id), pubkey) }
+})
+
+app.post('/me/passkey', { preHandler: auth }, async (req) => {
+  db.prepare('UPDATE users SET passkey = ? WHERE id = ?').run(newPasskey(), req.user.id)
+  return { announceUrl: announceUrl(userById.get(req.user.id).passkey) }
+})
+
+// ---------- Perfis ----------
+
+app.get('/users/:username', async (req, reply) => {
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(req.params.username)
+  if (!user) return reply.code(404).send({ error: 'Usuário não encontrado.' })
+  const uploads = db.prepare(`
+    SELECT infohash, title, category, size, poster_url, created_at FROM torrents
+    WHERE uploader_id = ? AND hidden = 0 ORDER BY created_at DESC LIMIT 20`).all(user.id)
+  const comments = db.prepare(`
+    SELECT c.id, c.body, c.video_time, c.created_at, t.infohash, t.title FROM comments c
+    JOIN torrents t ON t.infohash = c.infohash
+    WHERE c.user_id = ? AND t.hidden = 0 ORDER BY c.created_at DESC LIMIT 20`).all(user.id)
+  return { ...profileOf(user), uploads, comments }
+})
+
+app.get('/leaderboard', async () => {
+  const rows = db.prepare('SELECT * FROM users ORDER BY uploaded DESC, seed_seconds DESC LIMIT 25').all()
+  return rows.map(profileOf)
+})
+
+// ---------- Torrents ----------
+
+const torrentSummarySql = `
+  SELECT t.infohash, t.title, t.category, t.size, t.created_at, t.has_file, t.year, t.genres, t.tmdb_rating,
+         t.poster_url, t.scrape_seeders, t.scrape_leechers, t.overview, substr(t.description, 1, 200) AS excerpt,
+         u.username AS uploader,
+         (SELECT ROUND(AVG(score), 1) FROM ratings r WHERE r.infohash = t.infohash) AS rating,
+         (SELECT COUNT(*) FROM ratings r WHERE r.infohash = t.infohash) AS rating_count,
+         (SELECT COUNT(*) FROM comments c WHERE c.infohash = t.infohash) AS comment_count,
+         (SELECT COALESCE(SUM(value), 0) FROM votes v WHERE v.infohash = t.infohash) AS vote_score,
+         (SELECT value FROM votes v WHERE v.infohash = t.infohash AND v.user_id = :me) AS my_vote,
+         (SELECT COUNT(*) FROM peer_stats p WHERE p.infohash = t.infohash AND (p.downloaded > 0 OR p.seeding = 1)) AS snatches,
+         (SELECT COUNT(*) FROM peer_stats p WHERE p.infohash = t.infohash AND p.seeding = 1 AND p.last_seen > :online) AS members_seeding,
+         (SELECT COUNT(*) FROM peer_stats p WHERE p.infohash = t.infohash AND p.seeding = 0 AND p.last_seen > :online) AS members_leeching
+  FROM torrents t LEFT JOIN users u ON u.id = t.uploader_id
+  WHERE t.hidden = 0`
+
+const withSwarm = (row) => {
+  const { scrape_seeders: _s, scrape_leechers: _l, ...rest } = row
+  return { ...rest, ...swarmOf(row) }
+}
+
+app.get('/categories', async () => CATEGORIES)
+
+app.get('/torrents', { preHandler: optionalAuth }, async (req) => {
+  const { q = '', category = '', sort = 'new' } = req.query
+  const order = {
+    // "Em alta": votos com decaimento por idade (estilo Reddit)
+    hot: "vote_score / POWER((julianday('now') - julianday(t.created_at)) * 24 + 2, 1.5) DESC, t.created_at DESC",
+    top: 'rating IS NULL, rating DESC, rating_count DESC',
+    discussed: 'comment_count DESC, t.created_at DESC'
+  }[sort] || 't.created_at DESC'
+  const sql = `${torrentSummarySql}
+    AND (:q = '' OR t.title LIKE '%' || :q || '%')
+    AND (:category = '' OR t.category = :category)
+    ORDER BY ${order} LIMIT 200`
+  const rows = db.prepare(sql).all({ online: now() - ONLINE_WINDOW_S, q: String(q), category: String(category), me: req.user?.id ?? 0 }).map(withSwarm)
+  // seeders vêm em parte da memória do tracker, então essa ordenação é feita aqui
+  if (sort === 'seeded') rows.sort((a, b) => b.seeders - a.seeders || b.leechers - a.leechers)
+  return rows.slice(0, 100)
+})
+
+// Passo 1 de postar: o servidor lê o .torrent, busca no TMDB e devolve o conteúdo.
+// Passo 2: o app assina um evento `post` com esse conteúdo e manda para POST /events (e para a rede).
+app.post('/torrents/prepare', { preHandler: auth }, async (req) => prepareTorrent(req.body || {}))
+
+// Recebe eventos assinados (posts, comentários, votos, notas, perfil). A assinatura já autentica o autor.
+app.post('/events', async (req, reply) => {
+  const events = Array.isArray(req.body) ? req.body : [req.body]
+  let accepted = 0
+  for (const e of events.slice(0, 100)) {
+    if (store.has(e?.id)) { accepted++; continue }
+    if (e?.kind === 'mod' || e?.kind === 'cert') continue // só o próprio servidor emite pela API
+    if (gossip.publish(e)) accepted++
+  }
+  if (!accepted && events.length) return reply.code(400).send({ error: 'Evento inválido.' })
+  return { accepted }
+})
+
+const fullTorrent = db.prepare('SELECT * FROM torrents WHERE infohash = ?')
+
+app.get('/torrents/:infohash', { preHandler: optionalAuth }, async (req, reply) => {
+  const ih = req.params.infohash.toLowerCase()
+  const summary = db.prepare(`${torrentSummarySql} AND t.infohash = :ih`).get({ online: now() - ONLINE_WINDOW_S, ih, me: req.user?.id ?? 0 })
+  if (!summary) return reply.code(404).send({ error: 'Torrent não encontrado.' })
+  const t = fullTorrent.get(ih)
+  const me = req.user ? userById.get(req.user.id) : null
+  const comments = db.prepare(`
+    SELECT c.id, c.body, c.video_time, c.created_at, u.username, u.role FROM comments c
+    JOIN users u ON u.id = c.user_id WHERE c.infohash = ? ORDER BY c.created_at ASC`).all(ih)
+  const myRating = me
+    ? db.prepare('SELECT score FROM ratings WHERE infohash = ? AND user_id = ?').get(ih, me.id)?.score ?? null
+    : null
+  const myVote = me
+    ? db.prepare('SELECT value FROM votes WHERE infohash = ? AND user_id = ?').get(ih, me.id)?.value ?? 0
+    : 0
+  return {
+    ...withSwarm(summary),
+    description: t.description,
+    magnet: me ? personalizedMagnet(t, me.passkey) : t.magnet,
+    files: t.files_json ? JSON.parse(t.files_json) : null,
+    tmdb_id: t.tmdb_id,
+    tmdb_type: t.tmdb_type,
+    overview: t.overview,
+    runtime: t.runtime,
+    backdrop_url: t.backdrop_url,
+    canEdit: isMod(me), // editar e excluir: só admin e moderadores
+    comments,
+    myRating,
+    myVote
+  }
+})
+
+// .torrent personalizado com a passkey de quem baixa
+app.get('/torrents/:infohash/file', { preHandler: auth }, async (req, reply) => {
+  const t = fullTorrent.get(req.params.infohash.toLowerCase())
+  if (!t || t.hidden || !t.has_file) return reply.code(404).send({ error: 'Arquivo .torrent não disponível.' })
+  const me = userById.get(req.user.id)
+  const safeName = t.title.replace(/[^\w\s().-]+/g, '').trim() || t.infohash
+  return reply
+    .header('content-type', 'application/x-bittorrent')
+    .header('content-disposition', `attachment; filename="${safeName}.torrent"`)
+    .send(personalizedTorrentFile(t, me.passkey))
+})
+
+// Editar e excluir: só admin e moderadores. Vira um evento `mod` assinado pelo servidor,
+// então a mudança também vale para quem lê o catálogo direto da rede P2P.
+const modGuard = async (req, reply) => {
+  await auth(req, reply)
+  if (reply.sent) return
+  if (!isMod(userById.get(req.user.id))) return reply.code(403).send({ error: 'Só moderadores e o admin podem editar ou excluir.' })
+}
+
+app.patch('/torrents/:infohash', { preHandler: modGuard }, async (req, reply) => {
+  const ih = req.params.infohash.toLowerCase()
+  if (!fullTorrent.get(ih)) return reply.code(404).send({ error: 'Torrent não encontrado.' })
+  const { tmdb, cover, title, description, category } = req.body || {}
+  const changes = {}
+  if (tmdb?.id) {
+    const { title: _t, ...meta } = await tmdbDetails(tmdb.type, tmdb.id)
+    changes.meta = meta
+  }
+  if (cover) changes.meta = { ...changes.meta, poster_url: saveCover(cover) }
+  if (title) changes.title = String(title).trim().slice(0, 200)
+  if (description != null) changes.description = String(description).slice(0, 5000)
+  if (category) {
+    if (!CATEGORIES.includes(category)) return reply.code(400).send({ error: 'Categoria inválida.' })
+    changes.category = category
+  }
+  publishAsServer('mod', { target: ih, action: 'edit', changes })
+  return { ok: true }
+})
+
+app.delete('/torrents/:infohash', { preHandler: modGuard }, async (req, reply) => {
+  const ih = req.params.infohash.toLowerCase()
+  if (!fullTorrent.get(ih)) return reply.code(404).send({ error: 'Torrent não encontrado.' })
+  publishAsServer('mod', { target: ih, action: 'hide' })
+  return { ok: true }
+})
+
+app.post('/torrents/:infohash/report', { preHandler: auth }, async (req, reply) => {
+  const ih = req.params.infohash.toLowerCase()
+  const reason = String(req.body?.reason || '').trim()
+  if (!reason) return reply.code(400).send({ error: 'Explique o motivo da denúncia.' })
+  if (!db.prepare('SELECT 1 FROM torrents WHERE infohash = ?').get(ih)) return reply.code(404).send({ error: 'Torrent não encontrado.' })
+  db.prepare('INSERT INTO reports (infohash, user_id, reason) VALUES (?, ?, ?)').run(ih, req.user.id, reason.slice(0, 1000))
+  return { ok: true }
+})
+
+// ---------- TMDB ----------
+
+app.get('/tmdb/search', { preHandler: auth }, async (req) => {
+  const { q = '', type = 'movie', year } = req.query
+  if (!String(q).trim()) return []
+  return searchTmdb(String(q), type === 'tv' ? 'tv' : 'movie', year ? Number(year) : undefined)
+})
+
+// Sugestões a partir do nome do arquivo/release
+app.get('/tmdb/guess', { preHandler: auth }, async (req) => {
+  const guess = guessFromName(String(req.query.name || ''))
+  if (!guess.query || !tmdbEnabled()) return { guess, results: [] }
+  let results = await searchTmdb(guess.query, guess.type, guess.year ?? undefined)
+  if (!results.length && guess.year) results = await searchTmdb(guess.query, guess.type)
+  return { guess, results }
+})
+
+// ---------- Capas enviadas ----------
+
+const COVER_TYPES = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }
+
+app.get('/covers/:name', async (req, reply) => {
+  const name = req.params.name
+  const ext = /^[a-f0-9]{24}\.(png|jpg|webp)$/.exec(name)?.[1]
+  const file = path.join(coversDir, name)
+  if (!ext || !fs.existsSync(file)) return reply.code(404).send({ error: 'Capa não encontrada.' })
+  return reply.header('content-type', COVER_TYPES[ext]).header('cache-control', 'public, max-age=31536000, immutable')
+    .send(fs.readFileSync(file))
+})
+
+// ---------- Tracker (announce/scrape com passkey) ----------
+
+const userByPasskey = db.prepare('SELECT id FROM users WHERE passkey = ?')
+
+for (const action of ['announce', 'scrape']) {
+  app.get(`/${action}/:passkey`, (req, reply) => {
+    reply.hijack()
+    if (!userByPasskey.get(req.params.passkey)) {
+      return failure(reply.raw, 'Passkey inválida. Baixe o .torrent de novo pelo TheAnonyBay.')
+    }
+    tracker.onHttpRequest(req.raw, reply.raw, { action })
+  })
+}
+
+// ---------- Moderação ----------
+
+const modOnly = async (req, reply) => {
+  await auth(req, reply)
+  if (reply.sent) return
+  if (!isMod(userById.get(req.user.id))) return reply.code(403).send({ error: 'Apenas moderadores.' })
+}
+
+app.get('/mod/reports', { preHandler: modOnly }, async () => db.prepare(`
+  SELECT r.id, r.reason, r.created_at, r.infohash, t.title, t.hidden, u.username AS reporter FROM reports r
+  JOIN torrents t ON t.infohash = r.infohash JOIN users u ON u.id = r.user_id
+  WHERE r.resolved = 0 ORDER BY r.created_at ASC`).all())
+
+app.post('/mod/torrents/:infohash/hide', { preHandler: modOnly }, async (req) => {
+  publishAsServer('mod', { target: req.params.infohash.toLowerCase(), action: req.body?.hidden === false ? 'unhide' : 'hide' })
+  return { ok: true }
+})
+
+// ---------- Estatísticas de seed (enviadas pelo app a cada ~30 s) ----------
+
+app.post('/stats', { preHandler: auth }, async (req) => {
+  const reports = Array.isArray(req.body?.reports) ? req.body.reports.slice(0, 200) : []
+  const clamp = (n, max) => Math.min(Math.max(Math.floor(Number(n) || 0), 0), max)
+  const upsert = db.prepare(`
+    INSERT INTO peer_stats (user_id, infohash, uploaded, downloaded, seed_seconds, seeding, last_seen)
+    VALUES (:user, :ih, :up, :down, :secs, :seeding, :now)
+    ON CONFLICT (user_id, infohash) DO UPDATE SET
+      uploaded = uploaded + :up, downloaded = downloaded + :down, seed_seconds = seed_seconds + :secs,
+      seeding = :seeding, last_seen = :now`)
+  const setSize = db.prepare('UPDATE torrents SET size = ? WHERE infohash = ? AND size IS NULL')
+
+  let up = 0; let down = 0; let secs = 0
+  db.exec('BEGIN')
+  try {
+    for (const r of reports) {
+      const ih = String(r.infohash || '').toLowerCase()
+      if (!/^[a-f0-9]{40}$/.test(ih)) continue
+      const row = {
+        user: req.user.id,
+        ih,
+        up: clamp(r.uploaded, MAX_DELTA_BYTES),
+        down: clamp(r.downloaded, MAX_DELTA_BYTES),
+        secs: clamp(r.seedSeconds, 120),
+        seeding: r.seeding ? 1 : 0,
+        now: now()
+      }
+      upsert.run(row)
+      if (r.length > 0) setSize.run(clamp(r.length, Number.MAX_SAFE_INTEGER), ih)
+      up += row.up; down += row.down; secs += row.secs
+    }
+    db.prepare('UPDATE users SET uploaded = uploaded + ?, downloaded = downloaded + ?, seed_seconds = seed_seconds + ? WHERE id = ?')
+      .run(up, down, secs, req.user.id)
+    db.exec('COMMIT')
+  } catch (err) {
+    db.exec('ROLLBACK')
+    throw err
+  }
+  return profileOf(userById.get(req.user.id))
+})
+
+// ---------- Atividade recente ----------
+
+app.get('/activity', async () => db.prepare(`
+  SELECT * FROM (
+    SELECT 'upload' AS type, t.created_at, u.username, t.infohash, t.title, NULL AS body
+      FROM torrents t JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 0
+    UNION ALL
+    SELECT 'comment', c.created_at, u.username, t.infohash, t.title, c.body
+      FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0
+  ) ORDER BY created_at DESC LIMIT 30`).all())
+
+startScraper()
+await startP2P()
+await app.listen({ port: PORT, host: HOST })
