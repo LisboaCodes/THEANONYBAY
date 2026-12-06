@@ -33,6 +33,31 @@ export function addNodes (urls = []) {
   }
 }
 
+// Quando nenhum nó responde, testa de tempos em tempos e avisa as telas assim que algum volta
+const RECONNECT_MS = 5000
+const reconnectListeners = new Set()
+let reconnecting = false
+export const onReconnect = (cb) => { reconnectListeners.add(cb); return () => reconnectListeners.delete(cb) }
+
+function scheduleReconnect () {
+  if (reconnecting) return
+  reconnecting = true
+  const probe = async () => {
+    for (let i = 0; i < nodes.length; i++) {
+      try {
+        const res = await fetch(`${nodes[i]}/config`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+        if (!res.ok) continue
+        reconnecting = false
+        useNode(i)
+        reconnectListeners.forEach(cb => cb())
+        return
+      } catch {}
+    }
+    setTimeout(probe, RECONNECT_MS)
+  }
+  setTimeout(probe, RECONNECT_MS)
+}
+
 /** fetch com failover: só troca de nó quando o atual não responde (erro de rede ou timeout). */
 async function request (path, init = {}) {
   let lastError
@@ -46,6 +71,7 @@ async function request (path, init = {}) {
       lastError = err
     }
   }
+  scheduleReconnect()
   throw Object.assign(new Error('Nenhum servidor da comunidade respondeu. Mostrando o que está na rede P2P.'), { cause: lastError })
 }
 

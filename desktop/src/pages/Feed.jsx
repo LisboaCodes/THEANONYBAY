@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api } from '../lib/api.js'
+import { api, onReconnect } from '../lib/api.js'
 import { withFallback } from '../lib/p2p.js'
 import { CATEGORY_LABELS } from '../lib/format.js'
 import { CATEGORY_ICONS } from '../App.jsx'
@@ -26,6 +26,9 @@ export default function Feed () {
   const [error, setError] = useState(null)
   const prefs = usePrefs()
   const gated = category === 'adulto' && !prefs.showAdult
+  // Recarrega sozinho quando um servidor volta a responder
+  const [reconnects, setReconnects] = useState(0)
+  useEffect(() => onReconnect(() => setReconnects(n => n + 1)), [])
 
   useEffect(() => {
     if (gated) return
@@ -35,7 +38,7 @@ export default function Feed () {
     withFallback(() => api(`/torrents?${new URLSearchParams(query)}`), () => window.anony.p2p.feed(query))
       .then(({ data, offline }) => { setRows(data); setOffline(offline) })
       .catch(err => setError(err.message))
-  }, [q, category, sort, gated, prefs.showAdult])
+  }, [q, category, sort, gated, prefs.showAdult, reconnects])
 
   const setSort = (s) => {
     const next = new URLSearchParams(params)

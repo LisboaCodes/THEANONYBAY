@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, apiBytes, mediaUrl } from '../lib/api.js'
+import { api, apiBytes, mediaUrl, onReconnect } from '../lib/api.js'
 import { useAuth } from '../lib/auth.jsx'
 import { publish, withFallback } from '../lib/p2p.js'
 import { bytes, timeAgo, CATEGORY_LABELS } from '../lib/format.js'
@@ -34,6 +34,7 @@ export default function TorrentPage () {
     .then(({ data, offline }) => { setT(data); setOffline(offline) })
     .catch(err => setError(err.message)), [infohash])
   useEffect(() => { load() }, [load])
+  useEffect(() => onReconnect(() => { setError(null); load() }), [load])
 
   const hasVideo = !t?.files || t.files.some(f => VIDEO_RE.test(f.path))
 
