@@ -5,29 +5,21 @@ import { useAuth } from '../lib/auth.jsx'
 import { useTorrents } from '../lib/useTorrents.js'
 import { publish, withFallback } from '../lib/p2p.js'
 import { bytes, clock, speed } from '../lib/format.js'
-import { sourceFor, srtToVtt } from '../lib/torrent.js'
+import { sourceFor } from '../lib/torrent.js'
 import Comment from '../components/Comment.jsx'
-
-const SKIP_SECONDS = 10
-const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
+import Player from '../components/Player.jsx'
 
 export default function Watch () {
   const { infohash } = useParams()
   const [search] = useSearchParams()
   const startAt = Number(search.get('t')) || 0
   const { user } = useAuth()
-  const videoRef = useRef(null)
+  const playerRef = useRef(null)
   const [t, setT] = useState(null)
   const [stream, setStream] = useState(null)
-  const [buffering, setBuffering] = useState(true)
   const [error, setError] = useState(null)
-  const [playError, setPlayError] = useState(false)
   const [comment, setComment] = useState('')
   const [now, setNow] = useState(0)
-  const [paused, setPaused] = useState(false)
-  const [rate, setRate] = useState(1)
-  const [flash, setFlash] = useState(null) // feedback rápido dos atalhos ("+10s", "⏸")
-  const [subtitles, setSubtitles] = useState([])
   const stats = useTorrents().find(x => x.infoHash === infohash)
 
   const loadTorrent = useCallback(() => withFallback(() => api(`/torrents/${infohash}`), () => window.anony.p2p.detail(infohash))
@@ -49,77 +41,13 @@ export default function Watch () {
     let cancelled = false
     loadTorrent()
       .then(async data => window.anony.stream(await sourceOf(data), data.title))
-      .then(s => {
-        if (cancelled) return
-        setStream(s)
-        if (!s.browserPlayable) setPlayError(true)
-      })
+      .then(s => { if (!cancelled) setStream(s) })
       .catch(err => !cancelled && setError(err.message))
     return () => { cancelled = true }
-  }, [infohash, user.canStream, loadTorrent])
+  }, [infohash, user.canStream, loadTorrent]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Legendas que vêm no torrent: .srt é convertido para WebVTT, que o <video> entende
-  useEffect(() => {
-    if (!stream?.subtitles?.length) return
-    let urls = []
-    Promise.all(stream.subtitles.map(async s => {
-      const text = await (await fetch(s.url)).text()
-      const vtt = /\.vtt$/i.test(s.url) ? text : srtToVtt(text)
-      return { label: s.label, url: URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' })) }
-    })).then(list => {
-      urls = list.map(s => s.url)
-      setSubtitles(list)
-    }).catch(() => {})
-    return () => urls.forEach(u => URL.revokeObjectURL(u))
-  }, [stream])
-
-  const showFlash = (text) => {
-    setFlash(text)
-    clearTimeout(showFlash.timer)
-    showFlash.timer = setTimeout(() => setFlash(null), 700)
-  }
-
-  const togglePlay = useCallback(() => {
-    const v = videoRef.current
-    if (!v) return
-    if (v.paused) { v.play(); showFlash('▶') } else { v.pause(); showFlash('⏸') }
-  }, [])
-
-  const skip = useCallback((delta) => {
-    const v = videoRef.current
-    if (!v) return
-    v.currentTime = Math.max(0, Math.min(v.duration || Infinity, v.currentTime + delta))
-    showFlash(delta > 0 ? `+${delta}s` : `${delta}s`)
-  }, [])
-
-  const seek = (sec) => {
-    const v = videoRef.current
-    if (!v) return
-    v.currentTime = sec
-    v.play()
-  }
-
-  const changeRate = () => {
-    const next = SPEEDS[(SPEEDS.indexOf(rate) + 1) % SPEEDS.length]
-    setRate(next)
-    if (videoRef.current) videoRef.current.playbackRate = next
-    showFlash(`${next}×`)
-  }
-
-  // Atalhos: espaço/K pausa, ←/→ (ou J/L) voltam/avançam 10 s, F tela cheia, M mudo
-  useEffect(() => {
-    const onKey = (e) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return
-      const v = videoRef.current
-      if (!v) return
-      const key = e.key.toLowerCase()
-      if (key === ' ' || key === 'k') { e.preventDefault(); togglePlay() } else if (key === 'arrowright' || key === 'l') { e.preventDefault(); skip(SKIP_SECONDS) } else if (key === 'arrowleft' || key === 'j') { e.preventDefault(); skip(-SKIP_SECONDS) } else if (key === 'f') {
-        document.fullscreenElement ? document.exitFullscreen() : v.parentElement.requestFullscreen()
-      } else if (key === 'm') { v.muted = !v.muted; showFlash(v.muted ? '🔇' : '🔊') }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [togglePlay, skip])
+  // O tempo do player muda várias vezes por segundo; os comentários só precisam do segundo inteiro
+  const onTime = useCallback((sec) => setNow(prev => Math.floor(prev) === Math.floor(sec) ? prev : sec), [])
 
   const openExternal = async () => {
     const ok = await window.anony.openExternalPlayer(infohash).catch(() => false)
@@ -153,58 +81,20 @@ export default function Watch () {
   return (
     <div className="watch">
       <div className="watch-main">
-        <div className="player">
-          {stream && !playError && (
-            <video
-              ref={videoRef}
-              src={stream.url}
-              controls
-              autoPlay
-              preload="auto"
-              onLoadedMetadata={() => { if (startAt) videoRef.current.currentTime = startAt }}
-              onWaiting={() => setBuffering(true)}
-              onCanPlay={() => setBuffering(false)}
-              onPlaying={() => setBuffering(false)}
-              onPlay={() => setPaused(false)}
-              onPause={() => setPaused(true)}
-              onTimeUpdate={e => setNow(e.currentTarget.currentTime)}
-              onError={() => setPlayError(true)}
-              onDoubleClick={() => document.fullscreenElement ? document.exitFullscreen() : videoRef.current.parentElement.requestFullscreen()}
-            >
-              {subtitles.map(s => (
-                <track key={s.url} kind="subtitles" label={s.label} srcLang={s.label} src={s.url} default={/^pt/i.test(s.label)} />
-              ))}
-            </video>
-          )}
-          {buffering && !playError && !error && (
-            <div className="player-loading">
-              <div className="spinner" />
-              <div>{loadingText}</div>
-              {stats && (
-                <div className="small muted">
-                  ↓ {speed(stats.downloadSpeed)} · {stats.numPeers} peers · {(stats.progress * 100).toFixed(1)}% baixado
-                </div>
-              )}
-            </div>
-          )}
-          {flash && <div className="player-flash">{flash}</div>}
-          {playError && (
-            <div className="player-overlay">
-              <p>O player interno não toca esse formato ({stream?.fileName}).</p>
-              <button className="btn primary" onClick={openExternal}>Abrir no VLC</button>
-              <p className="small muted">O download e o seed continuam no app.</p>
-            </div>
-          )}
-          {error && <div className="player-overlay"><div className="error">{error}</div></div>}
-        </div>
-
-        <div className="player-controls">
-          <button className="ctrl" onClick={() => skip(-SKIP_SECONDS)} disabled={!stream || playError} title="Voltar 10 s (←)">⟲ 10</button>
-          <button className="ctrl ctrl-main" onClick={togglePlay} disabled={!stream || playError} title="Pausar/continuar (espaço)">{paused ? '▶' : '⏸'}</button>
-          <button className="ctrl" onClick={() => skip(SKIP_SECONDS)} disabled={!stream || playError} title="Avançar 10 s (→)">10 ⟳</button>
-          <button className="ctrl" onClick={changeRate} disabled={!stream || playError} title="Velocidade">{rate}×</button>
-          <span className="ctrl-time">{clock(now)}</span>
-          <span className="ctrl-hint small muted">espaço pausa · ←/→ 10 s · F tela cheia · M mudo</span>
+        <Player
+          stream={stream}
+          title={t?.title}
+          fileName={stream?.fileName}
+          startAt={startAt}
+          loadingText={loadingText}
+          stats={stats}
+          error={error}
+          onTime={onTime}
+          playerRef={playerRef}
+          onExternal={openExternal}
+        />
+        <div className="small muted player-hint">
+          espaço pausa · ←/→ 10 s · ↑/↓ volume · F tela cheia · M mudo · C legenda · &lt; &gt; velocidade
         </div>
 
         <div className="watch-bar card">
@@ -241,7 +131,7 @@ export default function Watch () {
         {timed.length === 0 && !t?.local && <div className="small muted">Nenhum comentário marcado no tempo ainda.</div>}
         {timed.map(c => (
           <div key={c.id} className={Math.abs(c.video_time - now) < 5 ? 'comment-live' : ''}>
-            <Comment comment={c} onSeek={seek} />
+            <Comment comment={c} onSeek={(sec) => playerRef.current?.seek(sec)} />
           </div>
         ))}
         {general.length > 0 && <h4 className="muted">Comentários gerais</h4>}

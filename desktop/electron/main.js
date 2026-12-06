@@ -13,6 +13,8 @@ const appConfig = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'anonybay.config.json'), 'utf8')) } catch { return {} }
 })()
 const API_URL = process.env.API_URL || appConfig.nodes?.[0] || 'http://127.0.0.1:4000'
+// Libera video.audioTracks no player: escolher entre áudio dublado e original nos arquivos DUAL (MKV/MP4 com várias faixas)
+app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks')
 const DEV_SERVER_URL = 'http://localhost:5173'
 
 let win = null

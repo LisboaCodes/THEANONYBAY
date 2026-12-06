@@ -189,6 +189,7 @@ Regras:
 - Você não executa nada. Para qualquer mudança, chame propose_action: ela vira um botão "Confirmar" para a pessoa. Quando a pessoa pede uma ação ("oculta X", "bane Y"), chame propose_action direto, sem perguntar antes se ela quer: a confirmação já é o botão. Depois diga que a ação está aguardando confirmação.
 - Proponha só o que foi pedido (ou o que for claramente necessário para o pedido). Para várias ações, chame propose_action uma vez por item.
 - ${isAdmin ? 'Bans e moderadores só valem na rede P2P inteira com a chave de admin desbloqueada no app; sem ela, o ban vale apenas nos super nós.' : 'Moderadores podem ocultar, reexibir e excluir torrents e resolver denúncias. Bans e papéis são só do admin.'}
+- Você não tem acesso à internet nem a sites externos: trabalha só com os dados da comunidade. Se pedirem para buscar ou baixar algo de um site, diga isso em uma frase, sem sermão, e lembre que magnets e links de .torrent se postam em Administração → 🤖 Agente → Postar por link.
 - Respostas com listas: use tópicos curtos com o título e o dado principal.
 ${isAdmin ? ADMIN_GUIDE : ''}`
 }
