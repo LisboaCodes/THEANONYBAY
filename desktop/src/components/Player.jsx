@@ -72,6 +72,19 @@ export default function Player ({ stream, title, fileName, startAt = 0, loadingT
   const [boxHeight, setBoxHeight] = useState(400)
   const [audioTracks, setAudioTracks] = useState(null) // null = navegador sem suporte a faixas
   const [activeAudio, setActiveAudio] = useState(0)
+  const [noAudio, setNoAudio] = useState(false) // true = imagem sem som decodificado (AC3/DTS); 'dismissed' = aviso fechado
+
+  // Alguns segundos depois de começar: se nenhuma faixa de áudio foi reconhecida e nada de som foi
+  // decodificado, o áudio está num formato que o Chromium não toca (comum em MKV com AC3/DTS)
+  useEffect(() => {
+    if (!playing || noAudio) return
+    const timer = setTimeout(() => {
+      const video = videoRef.current
+      if (!video || video.paused) return
+      if ((video.audioTracks?.length ?? 1) === 0 || video.webkitAudioDecodedByteCount === 0) setNoAudio(true)
+    }, 4000)
+    return () => clearTimeout(timer)
+  }, [playing, noAudio])
 
   const showFlash = useCallback((text) => {
     setFlash(text)
@@ -355,6 +368,13 @@ export default function Player ({ stream, title, fileName, startAt = 0, loadingT
         </div>
       )}
       {flash && <div className="player-flash">{flash}</div>}
+      {noAudio === true && !playError && (
+        <div className="np-notice" onClick={e => e.stopPropagation()}>
+          <span>🔇 Sem som: o áudio deste arquivo (AC3/DTS) não toca no player interno.</span>
+          <button className="btn small primary" onClick={onExternal}>Abrir no VLC</button>
+          <button className="np-link" onClick={() => setNoAudio('dismissed')}>Continuar sem som</button>
+        </div>
+      )}
       {playError && (
         <div className="np-overlay">
           <p>O player interno não toca esse formato ({fileName || stream?.fileName}).</p>

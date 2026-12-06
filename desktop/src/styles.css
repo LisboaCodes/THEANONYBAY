@@ -559,3 +559,4 @@ label.btn.small { font-size: 12px; }
 .player-hint { margin-top: 8px; }
 .link-preview-side { display: flex; flex-direction: column; gap: 8px; align-items: stretch; flex-shrink: 0; width: 130px; }
 .link-preview-side .btn { text-align: center; justify-content: center; }
+.np-notice { position: absolute; top: 64px; left: 50%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: center; max-width: 92%; background: #141110f2; border: 1px solid #ffffff26; border-radius: 12px; padding: 10px 14px; font-size: 13px; box-shadow: 0 10px 30px #000a; }

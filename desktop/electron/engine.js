@@ -7,8 +7,9 @@ import { spawn } from 'node:child_process'
 import os from 'node:os'
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mkv|mov|avi|wmv|ts)$/i
-// Formatos que o Chromium (player interno) costuma tocar; o resto vai para o VLC
-const BROWSER_PLAYABLE_EXT = /\.(mp4|m4v|webm|ogv)$/i
+// Formatos que o player interno (Chromium) tenta tocar: MKV/MP4 com H.264, x265 (HEVC), VP9 ou AV1 e áudio AAC/Opus/MP3.
+// Se o arquivo não abrir, ou se o áudio for AC3/DTS (imagem sem som), o player oferece o VLC. AVI/WMV/TS vão direto para o VLC.
+const BROWSER_PLAYABLE_EXT = /\.(mp4|m4v|webm|ogv|mkv|mov)$/i
 const SUBTITLE_EXT = /\.(srt|vtt)$/i
 
 // Regras da comunidade para remover um torrent já baixado (= parar de compartilhar).
