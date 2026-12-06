@@ -79,7 +79,7 @@ export function exportChanges (since) {
     FROM users WHERE updated_at > ?`).all(since)
   const keys = db.prepare('SELECT k.pubkey, u.username FROM user_keys k JOIN users u ON u.id = k.user_id').all()
   const stats = db.prepare('SELECT * FROM stats_origin WHERE updated_at > ?').all(since)
-  const reports = db.prepare(`SELECT r.uid, r.infohash, u.username AS reporter, r.reason, r.resolved, r.created_at, r.updated_at
+  const reports = db.prepare(`SELECT r.uid, r.infohash, u.username AS reporter, r.reason, r.kind, r.priority, r.resolved, r.created_at, r.updated_at
     FROM reports r JOIN users u ON u.id = r.user_id WHERE r.updated_at > ?`).all(since)
   const files = Object.fromEntries(Object.entries(FILE_DIRS).map(([kind, dir]) =>
     [kind, fs.readdirSync(dir).filter(name => FILE_NAME_RE[kind].test(name))]))
@@ -133,10 +133,10 @@ export function importChanges (data) {
     for (const r of data.reports || []) {
       const reporter = db.prepare('SELECT id FROM users WHERE username = ?').get(r.reporter)
       if (!reporter || !db.prepare('SELECT 1 FROM torrents WHERE infohash = ?').get(r.infohash)) continue
-      db.prepare(`INSERT INTO reports (uid, infohash, user_id, reason, resolved, created_at, updated_at)
-        VALUES (:uid, :infohash, :user, :reason, :resolved, :created_at, :updated_at)
+      db.prepare(`INSERT INTO reports (uid, infohash, user_id, reason, kind, priority, resolved, created_at, updated_at)
+        VALUES (:uid, :infohash, :user, :reason, :kind, :priority, :resolved, :created_at, :updated_at)
         ON CONFLICT (uid) DO UPDATE SET resolved = excluded.resolved, updated_at = excluded.updated_at
-        WHERE excluded.updated_at > reports.updated_at`).run({ ...pick(r, ['uid', 'infohash', 'reason', 'resolved', 'created_at', 'updated_at']), user: reporter.id })
+        WHERE excluded.updated_at > reports.updated_at`).run({ ...pick(r, ['uid', 'infohash', 'reason', 'resolved', 'created_at', 'updated_at']), kind: r.kind || 'other', priority: r.priority || 0, user: reporter.id })
     }
     for (const username of touched) recomputeTotals(username)
     db.exec('COMMIT')

@@ -3,17 +3,20 @@ import { bytes, timeAgo, CATEGORY_LABELS } from '../lib/format.js'
 import { CATEGORY_ICONS } from '../App.jsx'
 import Poster from './Poster.jsx'
 import VoteButton from './VoteButton.jsx'
+import { isAdult, usePrefs } from '../lib/prefs.js'
 
 /** Card de um torrent no feed, estilo post de rede social. */
 export default function PostCard ({ t }) {
   const navigate = useNavigate()
+  const prefs = usePrefs()
+  const blur = isAdult(t) && prefs.blurAdult
   const text = t.overview || t.excerpt
   const open = () => navigate(`/t/${t.infohash}`)
 
   return (
     <article className="post" onClick={open}>
       <VoteButton infohash={t.infohash} score={t.vote_score || 0} myVote={t.my_vote || 0} />
-      <Poster url={t.poster_url} title={t.title} className="post-poster" />
+      <Poster url={t.poster_url} title={t.title} className={`post-poster ${blur ? 'nsfw' : ''}`} />
       <div className="post-body">
         <div className="post-meta">
           <Link to={`/?c=${t.category}`} onClick={e => e.stopPropagation()} className="channel-tag">

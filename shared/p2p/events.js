@@ -13,7 +13,7 @@ const MAX_EVENT_BYTES = 64 * 1024
 const HEX40 = /^[a-f0-9]{40}$/
 const HEX64 = /^[a-f0-9]{64}$/
 
-export const CATEGORIES = ['filmes', 'series', 'animacao', 'documentarios', 'jogos', 'software', 'musica', 'livros', 'outros']
+export const CATEGORIES = ['filmes', 'series', 'animacao', 'documentarios', 'jogos', 'software', 'musica', 'livros', 'outros', 'adulto']
 
 export function generateIdentity () {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')

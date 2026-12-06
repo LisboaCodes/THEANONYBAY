@@ -4,6 +4,7 @@ import parseTorrent from 'parse-torrent'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import os from 'node:os'
 
 const VIDEO_EXT = /\.(mp4|m4v|webm|mkv|mov|avi|wmv|ts)$/i
 // Formatos que o Chromium (player interno) costuma tocar; o resto vai para o VLC
@@ -234,8 +235,24 @@ export class TorrentEngine {
     return item
   }
 
+  /** Limites de banda em KB/s (0 = sem limite) e pasta padrão para novos downloads. */
+  applySettings ({ maxDownloadKBps = 0, maxUploadKBps = 0, downloadPath, lowMemoryMode = 'auto' } = {}) {
+    this.client.throttleDownload(maxDownloadKBps > 0 ? maxDownloadKBps * 1024 : -1)
+    this.client.throttleUpload(maxUploadKBps > 0 ? maxUploadKBps * 1024 : -1)
+    if (downloadPath) this.downloadPath = downloadPath
+    this.lowMemoryMode = lowMemoryMode
+  }
+
+  /** Pouca RAM livre (ou modo forçado): evita trabalho opcional como o pré-carregamento. */
+  lowMemory () {
+    if (this.lowMemoryMode === 'on') return true
+    if (this.lowMemoryMode === 'off') return false
+    return os.freemem() < 700 * 1024 * 1024
+  }
+
   /** Conecta aos peers e baixa os metadados antes do usuário clicar em Assistir. */
   prefetch (source, title) {
+    if (this.lowMemory()) return
     this.add(source, title, { mode: 'prefetch' }).catch(() => {})
   }
 

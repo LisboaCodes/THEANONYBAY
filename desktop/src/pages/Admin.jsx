@@ -3,6 +3,9 @@ import { Link } from 'react-router-dom'
 import { api, getApiBase } from '../lib/api.js'
 import { useAuth } from '../lib/auth.jsx'
 import { bytes, ratio, timeAgo, CATEGORY_LABELS } from '../lib/format.js'
+import { REPORT_KINDS } from '../components/ReportForm.jsx'
+
+const kindLabel = (kind) => REPORT_KINDS.find(k => k[0] === kind)?.[1] || kind
 
 /** Assina com a chave de admin (pendrive), espalha pela rede e entrega ao super nó atual. */
 async function adminPublish (kind, content) {
@@ -117,10 +120,10 @@ function Reports ({ run }) {
   return (
     <div className="admin-list">
       {rows.map(r => (
-        <div key={r.id} className="admin-row">
+        <div key={r.id} className={`admin-row ${r.priority ? 'priority' : ''}`}>
           <div className="admin-row-main">
             <Link to={`/t/${r.infohash}`} className="strong">{r.title}</Link>
-            <div className="small">“{r.reason}”</div>
+            <div className="small"><b>{kindLabel(r.kind)}</b>{r.reason && r.reason !== r.kind ? ` · “${r.reason}”` : ''}</div>
             <div className="tiny muted">denunciado por {r.reporter} · {timeAgo(r.created_at)}{r.hidden ? ' · já oculto' : ''}</div>
           </div>
           <div className="admin-row-actions">

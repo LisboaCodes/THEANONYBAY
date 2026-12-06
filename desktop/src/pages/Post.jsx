@@ -30,6 +30,7 @@ export default function Post () {
   const [form, setForm] = useState({ title: '', category: 'filmes', description: '' })
   const [tmdb, setTmdb] = useState(null)
   const [cover, setCover] = useState(null) // { base64, preview }
+  const [adultConsent, setAdultConsent] = useState(false)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const set = (key) => (e) => setForm(f => ({ ...f, [key]: e.target.value }))
@@ -180,6 +181,13 @@ export default function Post () {
           </select>
         </label>
 
+        {form.category === 'adulto' && (
+          <label className="checkbox consent">
+            <input type="checkbox" checked={adultConsent} onChange={e => setAdultConsent(e.target.checked)} />
+            <span>Confirmo que <b>todas as pessoas</b> neste conteúdo são <b>maiores de 18 anos</b> e <b>consentiram</b> com a gravação e a publicação. Conteúdo íntimo publicado sem consentimento ou envolvendo menores resulta em remoção imediata e banimento.</span>
+          </label>
+        )}
+
         {useTmdb && hasSource && (
           <div>
             <div className="label">Informações do TMDB {tmdb && <span className="good small">· {tmdb.title} ({tmdb.year}) selecionado</span>}</div>
@@ -215,7 +223,7 @@ export default function Post () {
           Conteúdo denunciado é revisado pela moderação.
         </p>
         {error && <div className="error">{error}</div>}
-        <button className="btn primary" disabled={busy || creating || !hasSource}>{busy ? 'Postando…' : 'Postar'}</button>
+        <button className="btn primary" disabled={busy || creating || !hasSource || (form.category === 'adulto' && !adultConsent)}>{busy ? 'Postando…' : 'Postar'}</button>
       </form>
     </div>
   )

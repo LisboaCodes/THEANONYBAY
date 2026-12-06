@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld('anony', {
   pick: (kind) => call('dialog:pick', kind),
   onProfile: subscribe('profile'),
   config: () => call('app:config'),
+  settings: {
+    get: () => call('settings:get'),
+    set: (patch) => call('settings:set', patch)
+  },
   setApiBase: (url) => call('app:apiBase', url),
 
   // Chave de admin (arquivo do pendrive, decifrado só na memória do app)

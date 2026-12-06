@@ -4,7 +4,7 @@ import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import jwt from '@fastify/jwt'
 import { db, coversDir } from './db.js'
-import { hashPassword, verifyPassword, newPasskey, publicProfile, CATEGORIES } from './util.js'
+import { hashPassword, verifyPassword, newPasskey, publicProfile, CATEGORIES, REPORT_KINDS, PRIORITY_REPORT_KINDS, AUTO_HIDE_REPORTS } from './util.js'
 import { prepareTorrent, saveCover } from './catalog.js'
 import { tmdbEnabled, searchTmdb, tmdbDetails, guessFromName } from './tmdb.js'
 import {
@@ -14,6 +14,7 @@ import { adminPubkey, devMode, gossip, issueCert, linkKey, publishAsServer, serv
 import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
 import { addStats, exportChanges, readSyncFile, requireNode, startNodeSync, syncOnce } from './nodesync.js'
 import { backupNow, mirrors, startBackups } from './backup.js'
+import { IpRateLimiter } from '../../shared/p2p/ratelimit.js'
 
 const PORT = Number(process.env.PORT || 4000)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -200,8 +201,9 @@ app.get('/torrents', { preHandler: optionalAuth }, async (req) => {
   const sql = `${torrentSummarySql}
     AND (:q = '' OR t.title LIKE '%' || :q || '%')
     AND (:category = '' OR t.category = :category)
+    AND (:category = 'adulto' OR :adult = 1 OR t.category != 'adulto')
     ORDER BY ${order} LIMIT 200`
-  const rows = db.prepare(sql).all({ online: now() - ONLINE_WINDOW_S, q: String(q), category: String(category), me: req.user?.id ?? 0 }).map(withSwarm)
+  const rows = db.prepare(sql).all({ online: now() - ONLINE_WINDOW_S, q: String(q), category: String(category), adult: req.query.adult === '1' ? 1 : 0, me: req.user?.id ?? 0 }).map(withSwarm)
   // seeders vêm em parte da memória do tracker, então essa ordenação é feita aqui
   if (sort === 'seeded') rows.sort((a, b) => b.seeders - a.seeders || b.leechers - a.leechers)
   return rows.slice(0, 100)
@@ -212,7 +214,10 @@ app.get('/torrents', { preHandler: optionalAuth }, async (req) => {
 app.post('/torrents/prepare', { preHandler: auth }, async (req) => prepareTorrent(req.body || {}))
 
 // Recebe eventos assinados (posts, comentários, votos, notas, perfil). A assinatura já autentica o autor.
+const eventsLimiter = new IpRateLimiter({ max: 120, windowMs: 60_000 })
+
 app.post('/events', async (req, reply) => {
+  if (!eventsLimiter.allow(req.ip)) return reply.code(429).send({ error: 'Muitas ações em pouco tempo. Aguarde um minuto.' })
   const events = Array.isArray(req.body) ? req.body : [req.body]
   let accepted = 0
   for (const e of events.slice(0, 100)) {
@@ -307,10 +312,23 @@ app.delete('/torrents/:infohash', { preHandler: modGuard }, async (req, reply) =
 app.post('/torrents/:infohash/report', { preHandler: auth }, async (req, reply) => {
   const ih = req.params.infohash.toLowerCase()
   const reason = String(req.body?.reason || '').trim()
-  if (!reason) return reply.code(400).send({ error: 'Explique o motivo da denúncia.' })
+  const kind = REPORT_KINDS.includes(req.body?.kind) ? req.body.kind : 'other'
+  const priority = PRIORITY_REPORT_KINDS.includes(kind) ? 1 : 0
+  if (!reason && kind === 'other') return reply.code(400).send({ error: 'Explique o motivo da denúncia.' })
   if (!db.prepare('SELECT 1 FROM torrents WHERE infohash = ?').get(ih)) return reply.code(404).send({ error: 'Torrent não encontrado.' })
-  db.prepare('INSERT INTO reports (infohash, user_id, reason) VALUES (?, ?, ?)').run(ih, req.user.id, reason.slice(0, 1000))
-  return { ok: true }
+  db.prepare('INSERT INTO reports (infohash, user_id, reason, kind, priority) VALUES (?, ?, ?, ?, ?)')
+    .run(ih, req.user.id, reason.slice(0, 1000) || kind, kind, priority)
+  // Conteúdo íntimo sem consentimento / menor de idade: oculta já, sem esperar a moderação,
+  // quando pessoas diferentes denunciam. A moderação revisa e pode restaurar.
+  let autoHidden = false
+  if (priority) {
+    const reporters = db.prepare('SELECT COUNT(DISTINCT user_id) AS n FROM reports WHERE infohash = ? AND priority = 1 AND resolved = 0').get(ih).n
+    if (reporters >= AUTO_HIDE_REPORTS && !fullTorrent.get(ih).hidden) {
+      publishAsServer('mod', { target: ih, action: 'hide' })
+      autoHidden = true
+    }
+  }
+  return { ok: true, autoHidden }
 })
 
 // ---------- TMDB ----------
@@ -366,9 +384,9 @@ const modOnly = async (req, reply) => {
 }
 
 app.get('/mod/reports', { preHandler: modOnly }, async () => db.prepare(`
-  SELECT r.id, r.reason, r.created_at, r.infohash, t.title, t.hidden, u.username AS reporter FROM reports r
+  SELECT r.id, r.reason, r.kind, r.priority, r.created_at, r.infohash, t.title, t.hidden, u.username AS reporter FROM reports r
   JOIN torrents t ON t.infohash = r.infohash JOIN users u ON u.id = r.user_id
-  WHERE r.resolved = 0 ORDER BY r.created_at ASC`).all())
+  WHERE r.resolved = 0 ORDER BY r.priority DESC, r.created_at ASC`).all())
 
 app.post('/mod/torrents/:infohash/hide', { preHandler: modOnly }, async (req) => {
   publishAsServer('mod', { target: req.params.infohash.toLowerCase(), action: req.body?.hidden === false ? 'unhide' : 'hide' })
@@ -461,10 +479,10 @@ app.post('/stats', { preHandler: auth }, async (req) => {
 app.get('/activity', async () => db.prepare(`
   SELECT * FROM (
     SELECT 'upload' AS type, t.created_at, u.username, t.infohash, t.title, NULL AS body
-      FROM torrents t JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 0 AND u.banned = 0
+      FROM torrents t JOIN users u ON u.id = t.uploader_id WHERE t.hidden = 0 AND u.banned = 0 AND t.category != 'adulto'
     UNION ALL
     SELECT 'comment', c.created_at, u.username, t.infohash, t.title, c.body
-      FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0 AND u.banned = 0
+      FROM comments c JOIN users u ON u.id = c.user_id JOIN torrents t ON t.infohash = c.infohash WHERE t.hidden = 0 AND u.banned = 0 AND t.category != 'adulto'
   ) ORDER BY created_at DESC LIMIT 30`).all())
 
 // ---------- Replicação entre super nós (só nós certificados pelo admin) ----------

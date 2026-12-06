@@ -172,3 +172,11 @@ db.exec(`
   CREATE TRIGGER IF NOT EXISTS reports_touch_update AFTER UPDATE OF resolved ON reports WHEN NEW.updated_at = OLD.updated_at
   BEGIN UPDATE reports SET updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = NEW.id; END;
 `)
+
+// Denúncias com tipo e prioridade (conteúdo íntimo sem consentimento / menor de idade = prioritário)
+for (const [table, column, ddl] of [
+  ['reports', 'kind', "ALTER TABLE reports ADD COLUMN kind TEXT NOT NULL DEFAULT 'other'"],
+  ['reports', 'priority', 'ALTER TABLE reports ADD COLUMN priority INTEGER NOT NULL DEFAULT 0']
+]) {
+  if (!columns(table).includes(column)) db.exec(ddl)
+}

@@ -58,4 +58,9 @@ export function publicProfile (u, uploadsCount = 0) {
   }
 }
 
-export const CATEGORIES = ['filmes', 'series', 'animacao', 'documentarios', 'jogos', 'software', 'musica', 'livros', 'outros']
+export const CATEGORIES = ['filmes', 'series', 'animacao', 'documentarios', 'jogos', 'software', 'musica', 'livros', 'outros', 'adulto']
+
+// Tipos de denúncia; os prioritários ocultam o conteúdo automaticamente após 2 denúncias distintas
+export const REPORT_KINDS = ['fake', 'virus', 'copyright', 'nonconsensual', 'minor', 'spam', 'other']
+export const PRIORITY_REPORT_KINDS = ['nonconsensual', 'minor']
+export const AUTO_HIDE_REPORTS = 2

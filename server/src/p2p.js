@@ -9,6 +9,7 @@ import { torrentFilePath } from './tracker.js'
 import { generateIdentity, signEvent, verifyEvent } from '../../shared/p2p/events.js'
 import { Gossip } from '../../shared/p2p/gossip.js'
 import { Trust } from '../../shared/p2p/trust.js'
+import { EventRateLimiter } from '../../shared/p2p/ratelimit.js'
 import { configuredAdminPubkey } from './config.js'
 
 // ---------- Identidade deste super nó ----------
@@ -141,25 +142,28 @@ const appliers = {
   },
 
   mod (e) {
-    if (!isTrustedModKey(e.pubkey)) return
-    const { target, action, changes } = e.content
-    if (action === 'hide' || action === 'unhide') {
-      db.prepare('UPDATE torrents SET hidden = ? WHERE infohash = ?').run(action === 'hide' ? 1 : 0, target)
-      if (action === 'hide') db.prepare('UPDATE reports SET resolved = 1 WHERE infohash = ?').run(target)
-      return
-    }
-    const fields = {}
-    if (changes.title) fields.title = changes.title.trim()
-    if (changes.description != null) fields.description = changes.description
-    if (changes.category) fields.category = changes.category
-    if (changes.meta) Object.assign(fields, Object.fromEntries(Object.entries(applyMeta(changes.meta)).filter(([k]) => k in changes.meta)))
-    const keys = Object.keys(fields)
-    if (keys.length) db.prepare(`UPDATE torrents SET ${keys.map(k => `${k} = :${k}`).join(', ')} WHERE infohash = :target`).run({ ...fields, target })
+    if (isTrustedModKey(e.pubkey)) applyModContent(e.content)
   },
 
   // Certificados e bans: entram na cadeia de confiança; os do admin também mudam papéis/ban no banco
   cert (e) { trust.ingest(e); applyAuthority(e) },
   ban (e) { trust.ingest(e); applyAuthority(e) }
+}
+
+/** Efeito de uma ação de moderação no catálogo local (ocultar, restaurar, editar). */
+function applyModContent ({ target, action, changes }) {
+  if (action === 'hide' || action === 'unhide') {
+    db.prepare('UPDATE torrents SET hidden = ? WHERE infohash = ?').run(action === 'hide' ? 1 : 0, target)
+    if (action === 'hide') db.prepare('UPDATE reports SET resolved = 1 WHERE infohash = ?').run(target)
+    return
+  }
+  const fields = {}
+  if (changes.title) fields.title = changes.title.trim()
+  if (changes.description != null) fields.description = changes.description
+  if (changes.category) fields.category = changes.category
+  if (changes.meta) Object.assign(fields, Object.fromEntries(Object.entries(applyMeta(changes.meta)).filter(([k]) => k in changes.meta)))
+  const keys = Object.keys(fields)
+  if (keys.length) db.prepare(`UPDATE torrents SET ${keys.map(k => `${k} = :${k}`).join(', ')} WHERE infohash = :target`).run({ ...fields, target })
 }
 
 const AUTHORITY_KINDS = new Set(['mod', 'cert', 'ban'])
@@ -170,6 +174,8 @@ const hasStmt = db.prepare('SELECT 1 FROM events WHERE id = ?')
 const getStmt = db.prepare('SELECT json FROM events WHERE id = ?')
 const insertStmt = db.prepare('INSERT OR IGNORE INTO events (id, pubkey, kind, created_at, json) VALUES (?, ?, ?, ?, ?)')
 
+const limiter = new EventRateLimiter()
+
 export const store = {
   has: (id) => !!hasStmt.get(id),
   get: (id) => { const row = getStmt.get(id); return row && JSON.parse(row.json) },
@@ -178,6 +184,7 @@ export const store = {
   add (e) {
     if (!e?.id || hasStmt.get(e.id) || !verifyEvent(e)) return false
     if (trust.isBanned(e.pubkey)) return false // banidos pelo admin não publicam mais nada
+    if (!trust.isMod(e.pubkey) && !limiter.allow(e)) return false // anti-spam
     db.exec('BEGIN')
     try {
       insertStmt.run(e.id, e.pubkey, e.kind, e.created_at, JSON.stringify(e))
@@ -201,6 +208,9 @@ export const gossip = new Gossip({ Hyperswarm, store })
 export function publishAsServer (kind, content) {
   const event = signEvent(serverIdentity, kind, content)
   gossip.publish(event)
+  // Moderação feita por alguém logado neste nó vale aqui mesmo que o nó ainda não tenha sido
+  // certificado pelo admin (nesse caso a rede não obedece, mas o catálogo deste nó sim).
+  if (kind === 'mod' && !trust.isMod(serverIdentity.publicKey)) applyModContent(content)
   return event
 }
 

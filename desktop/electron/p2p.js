@@ -6,6 +6,7 @@ import Hyperswarm from 'hyperswarm'
 import { generateIdentity, signEvent, signText, verifyEvent, LINK_PREFIX } from '../../shared/p2p/events.js'
 import { Gossip } from '../../shared/p2p/gossip.js'
 import { Trust } from '../../shared/p2p/trust.js'
+import { EventRateLimiter } from '../../shared/p2p/ratelimit.js'
 
 const sqlDate = (unix) => new Date(unix * 1000).toISOString().slice(0, 19).replace('T', ' ')
 
@@ -13,6 +14,7 @@ class LocalStore {
   constructor (file, trustRoot) {
     this.file = file
     this.trust = new Trust(trustRoot) // raiz de confiança: chave de admin
+    this.limiter = new EventRateLimiter()
     this.events = new Map()
     this.posts = new Map() // infohash -> evento post (o mais antigo vale)
     this.comments = new Map() // infohash -> [eventos]
@@ -39,6 +41,8 @@ class LocalStore {
 
   add (e) {
     if (!e?.id || this.events.has(e.id) || !verifyEvent(e)) return false
+    if (this.trust.isBanned(e.pubkey)) return false
+    if (!this.trust.isMod(e.pubkey) && !this.limiter.allow(e)) return false // anti-spam
     fs.appendFileSync(this.file, JSON.stringify(e) + '\n')
     this.index(e)
     return true
@@ -135,11 +139,12 @@ class LocalStore {
     }
   }
 
-  feed ({ q = '', category = '', sort = 'hot' } = {}) {
+  feed ({ q = '', category = '', sort = 'hot', adult = false } = {}) {
     const needle = q.trim().toLowerCase()
     const now = Date.now() / 1000
     const rows = [...this.posts.keys()].map(ih => this.summary(ih)).filter(Boolean)
       .filter(r => (!category || r.category === category) && (!needle || r.title.toLowerCase().includes(needle)))
+      .filter(r => category === 'adulto' || adult || r.category !== 'adulto')
     const sorters = {
       hot: (a, b) => b.vote_score / Math.pow((now - b.created_unix) / 3600 + 2, 1.5) - a.vote_score / Math.pow((now - a.created_unix) / 3600 + 2, 1.5),
       new: (a, b) => b.created_unix - a.created_unix,

@@ -5,6 +5,8 @@ import { withFallback } from '../lib/p2p.js'
 import { CATEGORY_LABELS } from '../lib/format.js'
 import { CATEGORY_ICONS } from '../App.jsx'
 import PostCard from '../components/PostCard.jsx'
+import AgeGate from '../components/AgeGate.jsx'
+import { usePrefs } from '../lib/prefs.js'
 
 const SORTS = [
   ['hot', '🔥 Em alta'],
@@ -22,21 +24,26 @@ export default function Feed () {
   const [rows, setRows] = useState(null)
   const [offline, setOffline] = useState(false)
   const [error, setError] = useState(null)
+  const prefs = usePrefs()
+  const gated = category === 'adulto' && !prefs.showAdult
 
   useEffect(() => {
+    if (gated) return
     setRows(null)
     setError(null)
-    const query = { q, category, sort }
+    const query = { q, category, sort, ...(prefs.showAdult ? { adult: '1' } : {}) }
     withFallback(() => api(`/torrents?${new URLSearchParams(query)}`), () => window.anony.p2p.feed(query))
       .then(({ data, offline }) => { setRows(data); setOffline(offline) })
       .catch(err => setError(err.message))
-  }, [q, category, sort])
+  }, [q, category, sort, gated, prefs.showAdult])
 
   const setSort = (s) => {
     const next = new URLSearchParams(params)
     next.set('s', s)
     setParams(next)
   }
+
+  if (gated) return <AgeGate />
 
   return (
     <div className="feed">

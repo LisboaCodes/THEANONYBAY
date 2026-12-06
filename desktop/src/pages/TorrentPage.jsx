@@ -11,6 +11,9 @@ import Comment from '../components/Comment.jsx'
 import Poster from '../components/Poster.jsx'
 import TmdbPicker from '../components/TmdbPicker.jsx'
 import VoteButton from '../components/VoteButton.jsx'
+import AgeGate from '../components/AgeGate.jsx'
+import ReportForm from '../components/ReportForm.jsx'
+import { isAdult, usePrefs } from '../lib/prefs.js'
 
 const VIDEO_RE = /\.(mp4|m4v|webm|mkv|mov|avi)$/i
 
@@ -24,8 +27,8 @@ export default function TorrentPage () {
   const [notice, setNotice] = useState(null)
   const [comment, setComment] = useState('')
   const [panel, setPanel] = useState(null) // 'report' | 'edit' | 'delete'
-  const [reason, setReason] = useState('')
   const [showFiles, setShowFiles] = useState(false)
+  const prefs = usePrefs()
 
   const load = useCallback(() => withFallback(() => api(`/torrents/${infohash}`), () => window.anony.p2p.detail(infohash))
     .then(({ data, offline }) => { setT(data); setOffline(offline) })
@@ -42,6 +45,7 @@ export default function TorrentPage () {
 
   if (error) return <div className="error">{error}</div>
   if (!t) return <div className="post skeleton tall" />
+  if (isAdult(t) && !prefs.showAdult) return <AgeGate />
 
   const run = (fn) => async (...args) => {
     try { await fn(...args) } catch (err) { setNotice(err.message) }
@@ -65,14 +69,6 @@ export default function TorrentPage () {
     load()
   })
 
-  const sendReport = run(async (e) => {
-    e.preventDefault()
-    await api(`/torrents/${infohash}/report`, { method: 'POST', body: { reason } })
-    setPanel(null)
-    setReason('')
-    setNotice('Denúncia enviada para a moderação. Obrigado!')
-  })
-
   const remove = run(async () => {
     await api(`/torrents/${infohash}`, { method: 'DELETE' })
     navigate('/')
@@ -84,7 +80,7 @@ export default function TorrentPage () {
     <div className="thread">
       <article className="hero" style={backdrop ? { '--backdrop': `url("${backdrop}")` } : undefined}>
         <div className="hero-inner">
-          <Poster url={t.poster_url} title={t.title} className="hero-poster" />
+          <Poster url={t.poster_url} title={t.title} className={`hero-poster ${isAdult(t) && prefs.blurAdult ? 'nsfw' : ''}`} />
           <div className="hero-info">
             <div className="post-meta">
               <Link to={`/?c=${t.category}`} className="channel-tag">{CATEGORY_ICONS[t.category]} #{(CATEGORY_LABELS[t.category] || t.category).toLowerCase()}</Link>
@@ -127,12 +123,7 @@ export default function TorrentPage () {
             {!user.canStream && <div className="warn small">Seu ratio está abaixo de 0.3. Deixe o app em seed um tempo para voltar a assistir.</div>}
             {notice && <div className="notice">{notice}</div>}
 
-            {panel === 'report' && (
-              <form className="inline-form" onSubmit={sendReport}>
-                <input placeholder="Motivo: fake, vírus, violação de direitos autorais…" value={reason} onChange={e => setReason(e.target.value)} autoFocus />
-                <button className="btn danger" disabled={!reason.trim()}>Enviar denúncia</button>
-              </form>
-            )}
+            {panel === 'report' && <ReportForm infohash={infohash} onDone={(msg) => { setPanel(null); setNotice(msg) }} />}
             {panel === 'delete' && (
               <div className="inline-form confirm">
                 <span>Excluir “{t.title}” da comunidade? Ele some do catálogo e da rede P2P para todos.</span>

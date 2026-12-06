@@ -49,5 +49,6 @@ export const CATEGORY_LABELS = {
   software: 'Software',
   musica: 'Música',
   livros: 'Livros',
-  outros: 'Outros'
+  outros: 'Outros',
+  adulto: 'Adulto (+18)'
 }

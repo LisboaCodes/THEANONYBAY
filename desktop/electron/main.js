@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { TorrentEngine } from './engine.js'
 import { P2PNode } from './p2p.js'
 import { AdminSession } from './admin.js'
+import { Settings } from './settings.js'
 import fs from 'node:fs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -19,6 +20,9 @@ let tray = null
 let engine = null
 let p2p = null
 let admin = null
+let settings = null
+// Aberto pelo sistema na inicialização: começa só na bandeja
+const launchedHidden = process.argv.includes('--hidden')
 let quitting = false
 let trayHintShown = false
 
@@ -37,9 +41,10 @@ function createWindow () {
     height: 840,
     minWidth: 960,
     minHeight: 600,
-    backgroundColor: '#0e1014',
+    backgroundColor: '#efe7da',
     title: 'TheAnonyBay',
     autoHideMenuBar: true,
+    show: !launchedHidden, // iniciado com o sistema: fica só na bandeja, fazendo seed
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -136,6 +141,15 @@ function registerIpc () {
   handle('admin:unlock', (fileText, passphrase) => admin.unlock(fileText, passphrase))
   handle('admin:lock', () => admin.lock())
   handle('admin:publish', (kind, content) => admin.publish(kind, content))
+
+  // Configurações
+  handle('settings:get', () => ({ ...settings.get(), defaultDownloadPath: path.join(app.getPath('downloads'), 'TheAnonyBay'), lowMemoryNow: engine.lowMemory() }))
+  handle('settings:set', (patch) => {
+    const next = settings.set(patch)
+    engine.applySettings(next)
+    applyLoginItem(next)
+    return next
+  })
   handle('p2p:publish', (kind, content) => p2p.publish(kind, content))
   handle('p2p:ingest', (events) => p2p.ingest(events))
   handle('p2p:linkProof', (userId) => p2p.linkProof(userId))
@@ -143,9 +157,15 @@ function registerIpc () {
   handle('p2p:detail', (infohash) => p2p.detail(infohash))
 }
 
+function applyLoginItem ({ startWithSystem, startMinimized }) {
+  if (!app.isPackaged) return // em desenvolvimento não registra o Electron "cru" no sistema
+  app.setLoginItemSettings({ openAtLogin: startWithSystem, args: startMinimized ? ['--hidden'] : [] })
+}
+
 app.whenReady().then(() => {
+  settings = new Settings(path.join(app.getPath('userData'), 'settings.json'))
   engine = new TorrentEngine({
-    downloadPath: path.join(app.getPath('downloads'), 'TheAnonyBay'),
+    downloadPath: settings.get().downloadPath || path.join(app.getPath('downloads'), 'TheAnonyBay'),
     statePath: path.join(app.getPath('userData'), 'torrents.json'),
     apiUrl: API_URL,
     onProfile: (profile) => win?.webContents.send('profile', profile)
@@ -157,6 +177,8 @@ app.whenReady().then(() => {
   })
   p2p.start().catch(err => console.error('[p2p]', err.message))
   admin = new AdminSession({ p2p })
+  engine.applySettings(settings.get())
+  applyLoginItem(settings.get())
   registerIpc()
   createWindow()
   createTray()
