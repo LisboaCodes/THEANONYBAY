@@ -14,6 +14,7 @@ import Post from './pages/Post.jsx'
 import Profile from './pages/Profile.jsx'
 import Ranking from './pages/Ranking.jsx'
 import Admin from './pages/Admin.jsx'
+import Assistant from './pages/Assistant.jsx'
 import Settings from './pages/Settings.jsx'
 import logo from './assets/logo.png'
 
@@ -49,6 +50,7 @@ export default function App () {
                 <Route path="/u/:username" element={<Profile />} />
                 <Route path="/settings" element={<Settings />} />
                 {(user.role === 'admin' || user.role === 'mod') && <Route path="/admin" element={<Admin />} />}
+                {(user.role === 'admin' || user.role === 'mod') && <Route path="/assistant" element={<Assistant />} />}
                 <Route path="*" element={<Navigate to="/" />} />
               </Routes>
             </main>
@@ -106,6 +108,7 @@ function Sidebar () {
         <NavLink to={`/u/${user.username}`}><span>👤</span> Meu perfil</NavLink>
         <NavLink to="/settings"><span>⚙</span> Configurações</NavLink>
         {(user.role === 'admin' || user.role === 'mod') && <NavLink to="/admin"><span>🛡</span> Administração</NavLink>}
+        {(user.role === 'admin' || user.role === 'mod') && <NavLink to="/assistant"><span>💬</span> Assistente</NavLink>}
       </nav>
 
       <div className="nav-section">Canais</div>

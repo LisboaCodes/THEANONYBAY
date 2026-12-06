@@ -4,11 +4,12 @@ import { api, getApiBase } from '../lib/api.js'
 import { useAuth } from '../lib/auth.jsx'
 import { bytes, ratio, timeAgo, CATEGORY_LABELS } from '../lib/format.js'
 import { REPORT_KINDS } from '../components/ReportForm.jsx'
+import Poster from '../components/Poster.jsx'
 
 const kindLabel = (kind) => REPORT_KINDS.find(k => k[0] === kind)?.[1] || kind
 
 /** Assina com a chave de admin (pendrive), espalha pela rede e entrega ao super nó atual. */
-async function adminPublish (kind, content) {
+export async function adminPublish (kind, content) {
   const event = await window.anony.admin.publish(kind, content)
   await api('/events', { method: 'POST', body: event }).catch(() => {})
   return event
@@ -319,8 +320,95 @@ const STATUS_CLASS = { posted: 'seeding', skipped: 'waiting', error: 'paused', p
 const EMPTY_SOURCE = { name: '', type: 'site', url: '', follow: '', category: 'auto', require_ptbr: true }
 const ago = (unixSeconds) => timeAgo(new Date(unixSeconds * 1000).toISOString().slice(0, 19).replace('T', ' '))
 
-/** AnonyBot: fontes que o admin cadastra, configuração e histórico do que o agente postou ou ignorou. */
+const PTBR_LABELS = { dublado: 'Dublado', dual: 'Dual áudio', legendado: 'Legendado', nacional: 'Nacional', nao_se_aplica: 'Idioma não se aplica', nao: 'Sem PT-BR' }
+
+/** AnonyBot: em cima, postar por link (colar → prévia → postar); embaixo, recolhido, o modo automático. */
 function Agent ({ run, setMessage }) {
+  const [showAuto, setShowAuto] = useState(false)
+  return (
+    <div className="agent">
+      <LinkPoster run={run} setMessage={setMessage} />
+      <button className="section-toggle" onClick={() => setShowAuto(s => !s)}>
+        {showAuto ? '▾' : '▸'} Modo automático (fontes, agendamento e histórico)
+      </button>
+      {showAuto && <AgentAuto run={run} setMessage={setMessage} />}
+    </div>
+  )
+}
+
+function LinkPoster ({ run, setMessage }) {
+  const [url, setUrl] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [preview, setPreview] = useState(null)
+  const [form, setForm] = useState(null)
+  const set = (key) => (e) => setForm(f => ({ ...f, [key]: e.target.value }))
+
+  const analyze = run(async (e) => {
+    e.preventDefault()
+    setPreview(null)
+    setBusy(true)
+    try {
+      const p = await api('/admin/agent/preview', { method: 'POST', body: { url: url.trim() } })
+      setPreview(p)
+      setForm({ title: p.title, category: p.category, description: p.description })
+    } finally {
+      setBusy(false)
+    }
+  })
+
+  const post = run(async () => {
+    setBusy(true)
+    try {
+      const done = await api('/admin/agent/post', { method: 'POST', body: { url: preview.url, ...form, tmdb: preview.tmdb } })
+      setMessage({ text: <>Postado como AnonyBot: <Link to={`/t/${done.infohash}`}>{done.title}</Link></> })
+      setPreview(null)
+      setUrl('')
+    } finally {
+      setBusy(false)
+    }
+  })
+
+  return (
+    <section className="card form">
+      <h3>🤖 Postar por link</h3>
+      <p className="small muted">Cole um magnet ou o link de um arquivo .torrent. A IA monta título, canal e descrição, o TMDB traz a capa, e você revisa antes de postar.</p>
+      <form className="link-row" onSubmit={analyze}>
+        <input value={url} onChange={e => setUrl(e.target.value)} placeholder="magnet:?xt=urn:btih:…   ou   https://…/arquivo.torrent" />
+        <button className="btn primary" disabled={busy || !url.trim()}>{busy && !preview ? 'Analisando…' : 'Ver prévia'}</button>
+      </form>
+
+      {preview && form && (
+        <div className="link-preview">
+          <Poster url={preview.tmdb?.poster} title={form.title} className="link-preview-poster" />
+          <div className="link-preview-body">
+            <div className="chips">
+              <span className={`chip ${preview.ptbrOk ? 'chip-p2p' : preview.video ? 'chip-ban' : ''}`}>{PTBR_LABELS[preview.ptbr] || preview.ptbr}</span>
+              {preview.size && <span className="chip">{bytes(preview.size)}</span>}
+              {preview.fileCount != null && <span className="chip">{preview.fileCount} arquivo{preview.fileCount === 1 ? '' : 's'}</span>}
+              {preview.tmdb ? <span className="chip chip-star">TMDB ✓</span> : <span className="chip">sem TMDB</span>}
+            </div>
+            {preview.video && !preview.ptbrOk && <div className="warn small">Não achei áudio nem legenda em português nesse torrent.</div>}
+            <label>Título<input value={form.title} onChange={set('title')} /></label>
+            <label>Canal
+              <select value={form.category} onChange={set('category')}>
+                {Object.entries(CATEGORY_LABELS).filter(([k]) => k !== 'adulto').map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+              </select>
+            </label>
+            <label>Descrição<textarea rows={4} value={form.description} onChange={set('description')} /></label>
+            {preview.tmdb?.overview && <div className="small muted">Sinopse do TMDB (aparece no post): {preview.tmdb.overview}</div>}
+            <div className="actions">
+              <button className="btn primary" disabled={busy || form.title.trim().length < 2} onClick={post}>{busy ? 'Postando…' : 'Postar como AnonyBot'}</button>
+              <button className="btn ghost" onClick={() => setPreview(null)}>Cancelar</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** Modo automático: fontes que o admin cadastra, configuração e histórico do que o agente postou ou ignorou. */
+function AgentAuto ({ run, setMessage }) {
   const [data, setData] = useState(null)
   const [settings, setSettings] = useState(null)
   const [form, setForm] = useState(EMPTY_SOURCE)

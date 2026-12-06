@@ -15,9 +15,9 @@ import { generateIdentity, signEvent } from '../../shared/p2p/events.js'
 export const BOT_NAME = 'AnonyBot'
 export const SOURCE_TYPES = ['site', 'rss', 'archive', 'link']
 
-const LLM_URL = (process.env.AGENT_API_URL || 'https://api.klyro.tem.wtf/v1').replace(/\/$/, '')
-const LLM_KEY = process.env.AGENT_API_KEY || ''
-const LLM_MODEL = process.env.AGENT_MODEL || 'claude-haiku-4-5'
+export const LLM_URL = (process.env.AGENT_API_URL || 'https://api.klyro.tem.wtf/v1').replace(/\/$/, '')
+export const LLM_KEY = process.env.AGENT_API_KEY || ''
+export const LLM_MODEL = process.env.AGENT_MODEL || 'claude-haiku-4-5'
 export const llmEnabled = () => !!LLM_KEY
 
 const MAX_TORRENT_BYTES = 10 * 1024 * 1024
@@ -68,7 +68,7 @@ function ensureBotAccount () {
 
 async function fetchWithTimeout (url, ms = 20000) {
   const res = await fetch(url, { signal: AbortSignal.timeout(ms), headers: { 'user-agent': 'AnonyBot/1.0 (+TheAnonyBay)' } })
-  if (!res.ok) throw new Error(`HTTP ${res.status} em ${new URL(url).host}`)
+  if (!res.ok) throw Object.assign(new Error(`O site ${new URL(url).host} respondeu HTTP ${res.status} (link inexistente ou bloqueado).`), { statusCode: 422 })
   return res
 }
 
@@ -341,33 +341,24 @@ const logStmt = db.prepare('INSERT INTO agent_log (source_id, item_key, infohash
 const log = (source, item, status, { infohash = null, title = null, reason = null } = {}) =>
   logStmt.run(source.id, String(item.key).slice(0, 1000), infohash, (title || item.title || '').slice(0, 300) || null, status, reason ? String(reason).slice(0, 500) : null)
 
-async function processItem (source, item, ctx) {
-  const seen = alreadyHandled.get(source.id, String(item.key).slice(0, 1000))
-  if (seen.done || seen.errors >= MAX_ERRORS_PER_ITEM) return
-  ctx.examined++
-
+/** Baixa o .torrent (ou lê o magnet) de um item e devolve os dados dele. */
+async function loadTorrent (item) {
   let torrentFile = null
   if (item.torrentUrl) {
     try { torrentFile = await fetchTorrentFile(item.torrentUrl) } catch (err) { if (!item.magnet) throw err }
   }
   const info = torrentFile
     ? await parseTorrentFile(torrentFile)
-    : { infohash: infohashFromMagnet(item.magnet), name: new URLSearchParams(item.magnet.slice(item.magnet.indexOf('?') + 1)).get('dn'), files: null }
-  if (!info.infohash) return log(source, item, 'skipped', { reason: 'Magnet inválido.' })
-  if (db.prepare('SELECT 1 FROM torrents WHERE infohash = ?').get(info.infohash)) {
-    return log(source, item, 'skipped', { infohash: info.infohash, reason: 'Já está no catálogo.' })
-  }
+    : { infohash: infohashFromMagnet(item.magnet), name: new URLSearchParams(item.magnet.slice(item.magnet.indexOf('?') + 1)).get('dn'), files: null, size: null }
+  return { torrentFile, info }
+}
 
-  if (llmEnabled() && ctx.aiCalls >= ctx.maxAiCalls) { ctx.stop = true; return }
-  ctx.aiCalls++
+const inCatalog = (infohash) => !!db.prepare('SELECT 1 FROM torrents WHERE infohash = ?').get(infohash)
+
+/** Classificação (IA ou regras) + TMDB: canal, PT-BR, título final e descrição. */
+async function analyze (source, item, info) {
   const ai = llmEnabled() ? await askLlm(itemPrompt(source, item, info)) : heuristicClassify(source, item, info)
   const category = source.category !== 'auto' ? source.category : CATEGORIES.includes(ai.category) ? ai.category : 'outros'
-
-  if (ai.adult || category === 'adulto') return log(source, item, 'skipped', { infohash: info.infohash, title: ai.title, reason: 'Conteúdo adulto não é postado pelo agente.' })
-  if (source.require_ptbr && VIDEO_CATEGORIES.includes(category) && !PTBR_OK.includes(ai.ptbr)) {
-    return log(source, item, 'skipped', { infohash: info.infohash, title: ai.title, reason: 'Sem áudio ou legenda em português.' })
-  }
-
   let tmdb = null
   let base = String(ai.title || item.title || info.name || '').trim()
   if (ai.tmdb?.query && tmdbEnabled() && VIDEO_CATEGORIES.includes(category)) {
@@ -375,34 +366,114 @@ async function processItem (source, item, ctx) {
     let [hit] = await searchTmdb(ai.tmdb.query, type, ai.tmdb.year || undefined).catch(() => [])
     if (!hit && ai.tmdb.year) [hit] = await searchTmdb(ai.tmdb.query, type).catch(() => [])
     if (hit) {
-      tmdb = { type: hit.type, id: hit.id }
+      tmdb = { type: hit.type, id: hit.id, poster: hit.poster, overview: hit.overview, year: hit.year }
       base = `${hit.title}${hit.year ? ` (${hit.year})` : ''}`
     }
   }
-  const title = [base, ai.episode, ai.quality, PTBR_TAGS[ai.ptbr]].filter(Boolean).join(' ')
+  return {
+    ai,
+    category,
+    tmdb,
+    adult: !!ai.adult || category === 'adulto',
+    ptbrOk: PTBR_OK.includes(ai.ptbr),
+    title: [base, ai.episode, ai.quality, PTBR_TAGS[ai.ptbr]].filter(Boolean).join(' '),
+    description: String(ai.description || '').trim()
+  }
+}
+
+/** Grava o post no catálogo assinado pela chave do bot e espalha pela rede. */
+async function publishAsBot ({ torrentFile, magnet, title, description, category, tmdb }) {
+  const content = await prepareTorrent({ torrentFile, magnet: torrentFile ? null : magnet, title, description, category, tmdb: tmdb ? { type: tmdb.type, id: tmdb.id } : null })
+  // Passa pelo JSON como passaria pela rede (remove campos undefined antes de assinar)
+  const event = signEvent(botIdentity, 'post', JSON.parse(JSON.stringify(content)))
+  if (!gossip.publish(event)) throw new Error('A rede recusou o post (limite anti-spam?).')
+  return content
+}
+
+async function processItem (source, item, ctx) {
+  const seen = alreadyHandled.get(source.id, String(item.key).slice(0, 1000))
+  if (seen.done || seen.errors >= MAX_ERRORS_PER_ITEM) return
+  ctx.examined++
+
+  const { torrentFile, info } = await loadTorrent(item)
+  if (!info.infohash) return log(source, item, 'skipped', { reason: 'Magnet inválido.' })
+  if (inCatalog(info.infohash)) return log(source, item, 'skipped', { infohash: info.infohash, reason: 'Já está no catálogo.' })
+
+  if (llmEnabled() && ctx.aiCalls >= ctx.maxAiCalls) { ctx.stop = true; return }
+  ctx.aiCalls++
+  const a = await analyze(source, item, info)
+  if (a.adult) return log(source, item, 'skipped', { infohash: info.infohash, title: a.ai.title, reason: 'Conteúdo adulto não é postado pelo agente.' })
+  if (source.require_ptbr && VIDEO_CATEGORIES.includes(a.category) && !a.ptbrOk) {
+    return log(source, item, 'skipped', { infohash: info.infohash, title: a.ai.title, reason: 'Sem áudio ou legenda em português.' })
+  }
   const description = [
-    String(ai.description || '').trim(),
+    a.description,
     item.hints?.license && `Licença: ${item.hints.license}`,
     `Postado automaticamente pelo ${BOT_NAME} · fonte: ${source.name}${item.link ? ` (${item.link})` : ''}`
   ].filter(Boolean).join('\n\n')
 
   if (ctx.dryRun) {
     ctx.previews++
-    return log(source, item, 'preview', { infohash: info.infohash, title, reason: `${category} · ${ai.ptbr}${tmdb ? ' · TMDB ✓' : ''}` })
+    return log(source, item, 'preview', { infohash: info.infohash, title: a.title, reason: `${a.category} · ${a.ai.ptbr}${a.tmdb ? ' · TMDB ✓' : ''}` })
   }
 
   let content
   try {
-    content = await prepareTorrent({ torrentFile, magnet: torrentFile ? null : item.magnet, title, description, category, tmdb })
+    content = await publishAsBot({ torrentFile, magnet: item.magnet, title: a.title, description, category: a.category, tmdb: a.tmdb })
   } catch (err) {
-    if (err.statusCode === 409) return log(source, item, 'skipped', { infohash: info.infohash, title, reason: 'Já está no catálogo.' })
+    if (err.statusCode === 409) return log(source, item, 'skipped', { infohash: info.infohash, title: a.title, reason: 'Já está no catálogo.' })
     throw err
   }
-  // Passa pelo JSON como passaria pela rede (remove campos undefined antes de assinar)
-  const event = signEvent(botIdentity, 'post', JSON.parse(JSON.stringify(content)))
-  if (!gossip.publish(event)) throw new Error('A rede recusou o post (limite anti-spam?).')
   ctx.posted++
   log(source, item, 'posted', { infohash: content.infohash, title: content.title })
+}
+
+// ---------- Postar por link (colar → prévia → postar) ----------
+
+const LINK_SOURCE = { id: null, name: 'link colado', category: 'auto', require_ptbr: 0 }
+const linkError = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode })
+
+/** Analisa um magnet ou link de .torrent e devolve a prévia do post, sem postar nada. */
+export async function previewLink (url) {
+  const [item] = await readLink({ url: String(url || '') })
+  const { info } = await loadTorrent(item)
+  if (!info.infohash) throw linkError('Magnet inválido.')
+  if (inCatalog(info.infohash)) throw linkError('Esse torrent já está no catálogo.', 409)
+  const a = await analyze(LINK_SOURCE, item, info)
+  if (a.adult) throw linkError('Conteúdo adulto não é postado pelo agente. Poste pela tela normal, com a declaração de consentimento.')
+  return {
+    url: item.magnet || item.torrentUrl,
+    infohash: info.infohash,
+    name: info.name,
+    size: info.size || null,
+    fileCount: info.files?.length ?? null,
+    files: (info.files || []).slice(0, 15),
+    title: a.title,
+    category: a.category,
+    ptbr: a.ai.ptbr,
+    ptbrOk: a.ptbrOk,
+    video: VIDEO_CATEGORIES.includes(a.category),
+    description: a.description,
+    tmdb: a.tmdb
+  }
+}
+
+/** Posta como AnonyBot o link analisado, com os campos que o admin revisou na prévia. */
+export async function postLink ({ url, title, category, description, tmdb }) {
+  ensureBotAccount()
+  const [item] = await readLink({ url: String(url || '') })
+  const { torrentFile } = await loadTorrent(item)
+  if (!CATEGORIES.includes(category) || category === 'adulto') throw linkError('Canal inválido.')
+  const content = await publishAsBot({
+    torrentFile,
+    magnet: item.magnet,
+    title: String(title || '').trim(),
+    description: [String(description || '').trim(), `Postado pelo ${BOT_NAME}.`].filter(Boolean).join('\n\n'),
+    category,
+    tmdb: tmdb?.id ? tmdb : null
+  })
+  logStmt.run(null, item.key.slice(0, 1000), content.infohash, content.title.slice(0, 300), 'posted', 'link colado')
+  return { infohash: content.infohash, title: content.title }
 }
 
 const state = { running: false, lastRunAt: null, lastSummary: null }

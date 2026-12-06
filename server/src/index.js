@@ -15,7 +15,8 @@ import { LINK_PREFIX, verifyText } from '../../shared/p2p/events.js'
 import { addStats, exportChanges, readSyncFile, requireNode, startNodeSync, syncOnce } from './nodesync.js'
 import { backupNow, mirrors, startBackups } from './backup.js'
 import { IpRateLimiter } from '../../shared/p2p/ratelimit.js'
-import { SOURCE_TYPES, agentState, runAgent, saveAgentSettings, startAgent } from './agent.js'
+import { askAssistant } from './assistant.js'
+import { SOURCE_TYPES, agentState, postLink, previewLink, runAgent, saveAgentSettings, startAgent } from './agent.js'
 
 const PORT = Number(process.env.PORT || 4000)
 const HOST = process.env.HOST || '127.0.0.1'
@@ -571,6 +572,14 @@ app.delete('/admin/agent/log', { preHandler: adminOnly }, async () => {
   db.prepare("DELETE FROM agent_log WHERE status IN ('preview', 'error')").run()
   return { ok: true }
 })
+
+// Postar por link: o admin cola um magnet/.torrent, vê a prévia montada pela IA + TMDB e confirma
+app.post('/admin/agent/preview', { preHandler: adminOnly }, async (req) => previewLink(req.body?.url))
+app.post('/admin/agent/post', { preHandler: adminOnly }, async (req) => postLink(req.body || {}))
+
+// ---------- Assistente da moderação (conversa com a IA sobre os dados da comunidade) ----------
+
+app.post('/assistant', { preHandler: modOnly }, async (req) => askAssistant(userById.get(req.user.id), req.body?.messages || []))
 
 startScraper()
 await startP2P()
